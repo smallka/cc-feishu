@@ -138,6 +138,7 @@ async function main(): Promise<void> {
       assert.equal(rpcClient.requests[1].params.cwd, 'C:\\work\\repo-alpha');
       assert.equal(rpcClient.requests[1].params.sandbox, 'danger-full-access');
       assert.equal(rpcClient.requests[1].params.developerInstructions, 'Feishu bridge instructions');
+      assert.equal('model' in rpcClient.requests[1].params, false);
       assert.equal('sandboxMode' in rpcClient.requests[1].params, false);
       assert.equal('skipGitRepoCheck' in rpcClient.requests[1].params, false);
       assert.equal('networkAccessEnabled' in rpcClient.requests[1].params, false);
@@ -152,6 +153,7 @@ async function main(): Promise<void> {
       const session = new CodexMinimalSession({
         workingDirectory: 'C:\\work\\repo-alpha',
         resumeSessionId: 'resume-thread-id',
+        model: 'bot-model',
         developerInstructionsProvider: async () => 'Feishu bridge instructions',
       });
 
@@ -164,6 +166,7 @@ async function main(): Promise<void> {
         ['initialize', 'thread/resume'],
       );
       assert.equal(rpcClient.requests[1].params.threadId, 'resume-thread-id');
+      assert.equal(rpcClient.requests[1].params.model, 'bot-model');
       assert.equal(rpcClient.requests[1].params.cwd, 'C:\\work\\repo-alpha');
       assert.equal(rpcClient.requests[1].params.sandbox, 'danger-full-access');
       assert.equal('persistExtendedHistory' in rpcClient.requests[1].params, false);

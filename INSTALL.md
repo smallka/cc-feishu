@@ -226,6 +226,7 @@ npm start
 | `AGENT_PROVIDER` | Agent 类型，可选 `claude` / `codex` | `claude` |
 | `AGENT_WORK_ROOT` | 默认工作目录 | 当前进程目录 |
 | `CLAUDE_MODEL` | Claude 模型名 | `claude-opus-4-6` |
+| `CODEX_MODEL` | 飞书机器人新建和恢复 Codex 会话时使用的模型 | 沿用 Codex 默认值 |
 | `CODEX_DEVELOPER_INSTRUCTIONS` | Codex 新会话基础 developer instructions；设为空白可禁用默认飞书 Bot 上下文。若新建 Codex 会话时检测到 bot/app 凭证可向当前 chat 发送文件，或本地 user-authenticated `lark-cli` 具备文件发送能力，会自动追加文件交付提示 | 内置飞书 Bot 上下文 |
 | `SINGLE_INSTANCE_PORT` | 本地启动锁端口 | `8652` |
 | `NODE_ENV` | 运行环境 | `development` |

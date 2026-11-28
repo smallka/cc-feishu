@@ -1,4 +1,5 @@
 import logger from '../utils/logger';
+import config from '../config';
 import type { ChatAgent, OnErrorCallback, OnResponseCallback, SendMessageOptions } from '../agent/types';
 import {
   CodexMinimalSession,
@@ -30,6 +31,7 @@ export class CodexAgent implements ChatAgent {
     const launchConfig = resolveLegacyCodexLaunchOverrides();
     this.session = new CodexMinimalSession({
       workingDirectory: cwd,
+      model: config.codex.model,
       codexPathOverride: launchConfig.executablePath,
       codexArgsPrefix: launchConfig.argsPrefix,
       resumeSessionId,
@@ -40,6 +42,7 @@ export class CodexAgent implements ChatAgent {
       chatId,
       agentId: this.agentId,
       cwd,
+      model: config.codex.model,
       codexPathOverride: launchConfig.executablePath,
       codexArgsPrefix: launchConfig.argsPrefix,
       requestedResumeSessionId: resumeSessionId,

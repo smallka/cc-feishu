@@ -6,6 +6,7 @@ import { CodexAppServerRpcClient } from './app-server-rpc';
 
 export interface CodexMinimalSessionOptions {
   workingDirectory: string;
+  model?: string;
   codexPathOverride?: string;
   codexArgsPrefix?: string[];
   resumeSessionId?: string;
@@ -58,6 +59,7 @@ const MAX_START_RETRIES = 1;
 
 export class CodexMinimalSession {
   private readonly workingDirectory: string;
+  private readonly model?: string;
   private readonly codexPathOverride?: string;
   private readonly codexArgsPrefix?: string[];
   private readonly resumeSessionId?: string;
@@ -76,6 +78,7 @@ export class CodexMinimalSession {
 
   constructor(options: CodexMinimalSessionOptions) {
     this.workingDirectory = options.workingDirectory;
+    this.model = options.model;
     this.codexPathOverride = options.codexPathOverride;
     this.codexArgsPrefix = options.codexArgsPrefix;
     this.resumeSessionId = options.resumeSessionId;
@@ -369,26 +372,28 @@ export class CodexMinimalSession {
 
     rpcClient.notify('initialized');
 
+    const threadParams: Record<string, unknown> = {
+      cwd: this.workingDirectory,
+      approvalPolicy: 'never',
+      sandbox: 'danger-full-access',
+    };
+    if (this.model) {
+      threadParams.model = this.model;
+    }
+
     if (this.resumeSessionId) {
       await rpcClient.request('thread/resume', {
+        ...threadParams,
         threadId: this.resumeSessionId,
-        cwd: this.workingDirectory,
-        approvalPolicy: 'never',
-        sandbox: 'danger-full-access',
       });
     } else {
-      const threadStartParams: Record<string, unknown> = {
-        cwd: this.workingDirectory,
-        approvalPolicy: 'never',
-        sandbox: 'danger-full-access',
-      };
       const developerInstructions = await this.resolveDeveloperInstructions();
 
       if (developerInstructions) {
-        threadStartParams.developerInstructions = developerInstructions;
+        threadParams.developerInstructions = developerInstructions;
       }
 
-      await rpcClient.request('thread/start', threadStartParams);
+      await rpcClient.request('thread/start', threadParams);
     }
 
     const threadId = rpcClient.getThreadId();

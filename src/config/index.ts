@@ -23,6 +23,7 @@ interface Config {
     model: string;
   };
   codex: {
+    model?: string;
     developerInstructions: string | null;
   };
   app: {
@@ -188,6 +189,7 @@ const config: Config = {
     model: process.env.CLAUDE_MODEL || 'claude-opus-4-6',
   },
   codex: {
+    model: process.env.CODEX_MODEL?.trim() || undefined,
     developerInstructions: resolveCodexDeveloperInstructions(),
   },
   app: {
