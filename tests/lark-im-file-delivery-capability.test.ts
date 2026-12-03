@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
-import {
+
+process.env.FEISHU_APP_ID = process.env.FEISHU_APP_ID || 'test-app-id';
+process.env.FEISHU_APP_SECRET = process.env.FEISHU_APP_SECRET || 'test-app-secret';
+
+const {
   detectLarkImFileDeliveryAvailableWithRunner,
-} from '../src/lark-cli/im-file-delivery-capability';
+} = require('../src/lark-cli/im-file-delivery-capability') as typeof import('../src/lark-cli/im-file-delivery-capability');
 
 async function main(): Promise<void> {
   {

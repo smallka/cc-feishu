@@ -38,7 +38,7 @@ export class CLILauncher {
 
     logger.info('[CLILauncher] Spawning Claude Code CLI', { agentId: this.agentId, resume: !!resumeSessionId, cwd });
 
-    // 清除 CLAUDECODE 环境变量，避免嵌套会话检�?
+    // 清除 CLAUDECODE 环境变量，避免嵌套会话检测
     const env = { ...process.env };
     delete env.CLAUDECODE;
 
@@ -50,7 +50,7 @@ export class CLILauncher {
     });
 
     this.process.stdout?.on('data', (_data: Buffer) => {
-      // stdout 现在用于 NDJSON 通信，不再记录日�?
+      // stdout 现在用于 NDJSON 通信，不再记录日志
     });
 
     this.process.stderr?.on('data', (data: Buffer) => {
@@ -61,7 +61,7 @@ export class CLILauncher {
     this.process.on('exit', (code) => {
       logger.info('[CLILauncher] CLI process exited', { agentId: this.agentId, code });
       this.process = null;
-      // 触发所有退出回�?
+      // 触发所有退出回调
       for (const cb of this.exitCallbacks) {
         try {
           cb(code);

@@ -1,5 +1,8 @@
 import assert from 'assert/strict';
 
+process.env.FEISHU_APP_ID = process.env.FEISHU_APP_ID || 'test-app-id';
+process.env.FEISHU_APP_SECRET = process.env.FEISHU_APP_SECRET || 'test-app-secret';
+
 const {
   parseMessageTask,
 } = require('../src/handlers/message-intake') as typeof import('../src/handlers/message-intake');
