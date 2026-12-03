@@ -11,11 +11,7 @@
     "test": "npm run test:unit",
     "test:unit": "node tests/run-unit-tests.js",
     "verify:codex-minimal": "npm run build && node dist/codex-minimal/verify.js",
-    "test:chat-binding": "ts-node tests/chat-binding.test.ts",
-    "test:group-chat-auto-bind": "ts-node tests/group-chat-auto-bind.test.ts",
-    "test:private-chat-default-cwd": "ts-node tests/private-chat-default-cwd.test.ts",
     "test:smoke:codex-app-server": "ts-node tests/codex-app-server-smoke.ts",
-    "test:codex-app-server-smoke": "npm run test:smoke:codex-app-server",
     "test:e2e:feishu": "ts-node tests/feishu-api-e2e.ts",
     "test:e2e:feishu-codex-prompt": "ts-node tests/feishu-codex-prompt-e2e.ts",
     "test:e2e:feishu-codex-ppt-upload": "ts-node tests/feishu-codex-ppt-upload-e2e.ts",
@@ -23,12 +19,7 @@
     "test:manual:multi-turn": "ts-node tests/multi-turn.ts",
     "test:manual:tool-use": "ts-node tests/tool-use.ts",
     "test:manual:tool-permission": "ts-node tests/tool-permission.ts",
-    "test:manual:multi-session": "ts-node tests/multi-session.ts",
-    "test:stdio": "npm run test:manual:stdio",
-    "test:multi-turn": "npm run test:manual:multi-turn",
-    "test:tool-use": "npm run test:manual:tool-use",
-    "test:tool-permission": "npm run test:manual:tool-permission",
-    "test:multi-session": "npm run test:manual:multi-session"
+    "test:manual:multi-session": "ts-node tests/multi-session.ts"
   },
   "keywords": [
     "feishu",
@@ -54,5 +45,3 @@
     "node": ">=18.0.0"
   }
 }
-
-
