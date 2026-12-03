@@ -35,8 +35,7 @@ pm2 save
 ```text
 src/      应用源码
 tests/    测试与验证脚本
-docs/     仓库级文档和协议说明
-vendor/   随仓库维护的最小依赖快照
+docs/     仓库级维护与排障文档
 ```
 
 - [`INSTALL.md`](./INSTALL.md) - 安装、配置与启动说明

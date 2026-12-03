@@ -1,12 +1,12 @@
-﻿# 安装与配置指南
+# 安装与配置指南
 
 ## 前置条件
 
 - Node.js 18+
 - 飞书应用已启用机器人与事件订阅
 - 所需 Agent 已可用
+  - 使用 Codex 时，需要本机可执行 `codex`
   - 使用 Claude 时，需要本机可执行 `claude`
-  - 使用 Codex 时，需要本机可执行相应的 Codex 命令
 
 ## 安装步骤
 
@@ -29,9 +29,9 @@ cp .env.example .env
 ```env
 FEISHU_APP_ID=cli_xxxxxxxxxx
 FEISHU_APP_SECRET=xxxxxxxxxxxxxx
-AGENT_PROVIDER=claude
+FEISHU_ALLOWED_OPEN_IDS=ou_xxxxxxxxxx
+AGENT_PROVIDER=codex
 AGENT_WORK_ROOT=C:\work
-CLAUDE_MODEL=claude-opus-4-6
 SINGLE_INSTANCE_PORT=8652
 NODE_ENV=development
 LOG_LEVEL=info
@@ -71,8 +71,7 @@ LOG_LEVEL=info
 
 #### 3.5 将机器人加入群聊
 
-- 创建测试群
-- 将机器人加入测试群
+- 创建群聊并将机器人加入目标群
 
 ## 启动方式
 
@@ -89,83 +88,42 @@ npm run build
 npm start
 ```
 
-### Worktree 独立测试实例
+### 独立开发环境与飞书 E2E
 
-如果主干已经在跑一套 bot，而你要在当前 worktree 常驻运行另一套测试 bot，推荐直接使用独立的 PM2 配置：
+每个飞书应用（`FEISHU_APP_ID`）同时只允许一条活跃长连接。推荐使用独立系统环境隔离开发态与生产态（例如在 WSL 2 原生文件系统目录运行开发 Bot，并在 `/etc/wsl.conf` 设置 `[interop] appendWindowsPath=false` 防止穿透宿主机工具链），一个环境只维护一套 `.env`、一套默认 `lark-cli` 和一个独立 Bot。
 
-```powershell
-New-Item -ItemType Directory -Force logs
-npm run build
-pm2 start ecosystem.testbot.config.js
-pm2 save
-```
+真实飞书收发验证是显式 opt-in 脚本，不会被 `npm test` 自动执行。先在当前开发环境初始化默认 `lark-cli` 并登录用户身份：
 
-常用命令：
-
-```powershell
-pm2 status
-pm2 logs cc-feishu-ts-testbot
-pm2 restart cc-feishu-ts-testbot
-pm2 stop cc-feishu-ts-testbot
-```
-
-说明：
-
-- `ecosystem.testbot.config.js` 会显式指定应用只加载 worktree 根目录下的 `.env.testbot`
-- 一旦使用该配置，不会再回退读取 `.env`
-- 这份文件默认使用独立的 `SINGLE_INSTANCE_PORT=18652`
-- 群目录绑定会写入独立文件 `data/chat-bindings.test.json`
-- 日志会落到 `logs/pm2-testbot-out.log` 和 `logs/pm2-testbot-error.log`
-- 启动前只需要把 `.env.testbot` 里的测试飞书应用凭据和测试白名单改成真实值
-- 这套方式不会影响主干实例的本地锁和群绑定状态
-
-#### testbot API 级 E2E
-
-真实飞书收发验证使用显式 opt-in 脚本，不会被 `npm test` 自动执行。脚本会用用户身份向测试群发送 `/stat`，再通过 API 读取同群消息，确认 testbot 返回包含 `Provider:` 的状态信息。
-
-先为 testbot 准备独立的 `lark-cli` 配置目录，避免混用主账号配置：
-
-```powershell
-$env:LARKSUITE_CLI_CONFIG_DIR="C:\work\cc-feishu\.lark-cli-testbot"
-$secret = "<FEISHU_APP_SECRET from .env.testbot>"
-$secret | lark-cli config init --app-id "<FEISHU_APP_ID from .env.testbot>" --app-secret-stdin --brand feishu
+```bash
+printf "%s" "<FEISHU_APP_SECRET>" | lark-cli config init --app-id "<FEISHU_APP_ID>" --app-secret-stdin --brand feishu
 lark-cli auth login --scope "im:message im:message.send_as_user im:message.group_msg:get_as_user contact:user.base:readonly"
-lark-cli auth status --verify
+lark-cli auth status --verify --json
 ```
 
-把 `auth status --verify` 输出里的 `userOpenId` 加入 `.env.testbot` 的 `FEISHU_ALLOWED_OPEN_IDS`，并在 `.env.testbot` 固定该实例使用的 CLI 配置目录：
+将 `auth status --verify --json` 输出里的 `identities.user.openId` 加入当前目录 `.env` 的 `FEISHU_ALLOWED_OPEN_IDS`，并配置测试群 ID：
 
 ```env
-LARKSUITE_CLI_CONFIG_DIR=C:\work\cc-feishu\.lark-cli-testbot
 FEISHU_E2E_CHAT_ID=oc_xxx
 ```
 
-确保 testbot 已加入目标测试群。随后运行 E2E 时仍需让测试脚本加载同一份实例配置，推荐在当前 shell 设置 `APP_ENV_FILE`：
+确认开发 Bot 已启动并加入该测试群后，运行对应 E2E 脚本：
 
-```powershell
-$env:APP_ENV_FILE=".env.testbot"
+```bash
 npm run test:e2e:feishu
+npm run test:e2e:feishu-codex-prompt
+npm run test:e2e:feishu-codex-ppt-upload
 ```
 
 说明：
 
-- 该测试会在 `FEISHU_E2E_CHAT_ID` 指定的群里发送一条真实可见的 `/stat`。
-- 如需验证 Codex 新会话是否吃到飞书 Bot 交互环境提示词，可在构建并重启 testbot 后执行 `npm run test:e2e:feishu-codex-prompt`。该测试会先发送 `/new`，再发送一条短 Codex prompt 探针并等待回复。
-- 可用 `FEISHU_E2E_TIMEOUT_MS` 调整等待 bot 回复的超时时间，默认 `60000ms`。
-- 可用 `FEISHU_CODEX_PROMPT_E2E_TIMEOUT_MS` 调整等待 Codex prompt 探针回复的超时时间，默认 `180000ms`。
-- 如果 scope 不足，脚本会提示需要重新 `auth login --scope ...`。
-
-Codex 默认文件交付使用 testbot 应用 / bot 权限把文件发送到当前飞书会话；这不依赖 testbot 专用 user token 具备 `im:resource`。如果需要手工用 `lark-cli im +messages-send --as user --file ...` 发送文件，可额外给该 user token 增量授权：
-
-```powershell
-$env:LARKSUITE_CLI_CONFIG_DIR="C:\work\cc-feishu\.lark-cli-testbot"
-lark-cli auth login --scope "im:resource"
-lark-cli auth check --scope "im:message im:resource"
-```
+- `test:e2e:feishu` 会向 `FEISHU_E2E_CHAT_ID` 发送一条真实可见的 `/stat`，并确认回复包含 `Provider:`。
+- `test:e2e:feishu-codex-prompt` 会发送 `/new` 和短提示词探针，验证新 Codex 会话吃到飞书交互上下文。
+- 可用 `FEISHU_E2E_TIMEOUT_MS`（默认 `60000`）和 `FEISHU_CODEX_PROMPT_E2E_TIMEOUT_MS`（默认 `180000`）调整超时时间。
+- 如需手工使用 `lark-cli im +messages-send --as user --file ...` 发送文件，可增量授权：`lark-cli auth login --scope "im:resource"`。
 
 ### 使用 PM2 托管
 
-推荐在 Windows 常驻运行时使用项目根目录下的 `ecosystem.config.js`：
+推荐在常驻运行时使用项目根目录下的 `ecosystem.config.js`：
 
 ```powershell
 New-Item -ItemType Directory -Force logs
@@ -185,37 +143,18 @@ pm2 stop cc-feishu-ts
 
 说明：
 
-- `ecosystem.config.js` 已固定工作目录为项目根目录，`.env` 会按当前仓库结构自动加载。
-- 默认日志会落到 `logs/pm2-out.log` 和 `logs/pm2-error.log`。
-- 测试 bot 请使用 `ecosystem.testbot.config.js`，不要和主配置混用。
+- `ecosystem.config.js` 已固定工作目录为项目根目录，自动加载根目录 `.env`。
+- 默认日志落到 `logs/pm2-out.log` 和 `logs/pm2-error.log`。
 - 若在 Windows 下使用 `codex` provider，建议在 `.env` 中显式配置 `CODEX_CMD`，避免因运行用户不同导致找不到 Codex CLI。
 - 若在 Windows 11 下遇到 PM2 的 `spawn wmic ENOENT`，可参考 `docs/pm2-win11-pidusage-fix.md`。
 
 ## 单连接启动锁
 
-应用在启动时会先获取本地端口锁，再初始化 WebSocket 连接。这样可以避免同一台机器上出现多个本地进程同时持有飞书长连接。
+应用在启动时会先获取本地端口锁，再初始化 WebSocket 连接，防止同一台机器上误启多个进程同时持有飞书长连接。
 
-可配置环境变量：
-
-- `SINGLE_INSTANCE_PORT`：本地启动锁使用的 TCP 端口，默认 `8652`
-
-固定内置参数：
-
-- 启动锁总等待时长：`5000ms`
-- 启动锁重试间隔：`300ms`
-
-行为说明：
-
-- 第一个进程正常启动
-- 第二个进程会短暂重试
-- 超过重试窗口仍未拿到锁时，第二个进程退出
-
-Windows 示例：
-
-```powershell
-$env:SINGLE_INSTANCE_PORT="8652"
-npm start
-```
+- 可配置变量：`SINGLE_INSTANCE_PORT`（默认 `8652`）
+- 内置参数：总等待时长 `5000ms`，重试间隔 `300ms`
+- 第一个进程正常启动；第二个进程重试超时后自动退出
 
 ## 环境变量说明
 
@@ -223,11 +162,18 @@ npm start
 |------|------|--------|
 | `FEISHU_APP_ID` | 飞书应用 ID | 必填 |
 | `FEISHU_APP_SECRET` | 飞书应用密钥 | 必填 |
-| `AGENT_PROVIDER` | Agent 类型，可选 `claude` / `codex` | `claude` |
+| `FEISHU_ALLOWED_OPEN_IDS` | 允许操作机器人的 `open_id` 白名单（英文逗号分隔） | 空（拒绝所有用户） |
+| `AGENT_PROVIDER` | Agent 类型，可选 `codex` / `claude` | `codex` |
 | `AGENT_WORK_ROOT` | 默认工作目录 | 当前进程目录 |
+| `AGENT_IDLE_TTL_MS` | 空闲 Agent 自动回收时间（毫秒） | `14400000`（4 小时） |
+| `AGENT_SESSION_DAY_CUTOFF_HOUR` | 工作日会话切分小时（0-23） | `5` |
+| `AGENT_STALLED_TASK_HEARTBEAT_THRESHOLDS_MS` | 连续无内部活动时的保底心跳递增阈值（毫秒，逗号分隔） | `120000,300000,600000` |
+| `AGENT_STALLED_TASK_HEARTBEAT_INTERVAL_MS` | 达到最后阈值后的重复心跳间隔（毫秒） | `600000` |
+| `CHAT_BINDINGS_FILE` | 群目录绑定持久化文件路径（相对路径按启动目录解析） | `data/chat-bindings.json` |
 | `CLAUDE_MODEL` | Claude 模型名 | `claude-opus-4-6` |
 | `CODEX_MODEL` | 飞书机器人新建和恢复 Codex 会话时使用的模型 | 沿用 Codex 默认值 |
-| `CODEX_DEVELOPER_INSTRUCTIONS` | Codex 新会话基础 developer instructions；设为空白可禁用默认飞书 Bot 上下文。若新建 Codex 会话时检测到 bot/app 凭证可向当前 chat 发送文件，或本地 user-authenticated `lark-cli` 具备文件发送能力，会自动追加文件交付提示 | 内置飞书 Bot 上下文 |
+| `CODEX_CMD` | 显式指定 Codex 可执行文件路径 | `codex` |
+| `CODEX_DEVELOPER_INSTRUCTIONS` | Codex 新会话基础 developer instructions；设为空白可禁用默认飞书 Bot 上下文 | 内置飞书 Bot 上下文 |
 | `SINGLE_INSTANCE_PORT` | 本地启动锁端口 | `8652` |
 | `NODE_ENV` | 运行环境 | `development` |
 | `LOG_LEVEL` | 日志级别 | `info` |
@@ -248,12 +194,6 @@ npm start
 
 1. 当前机器上是否已经有一个实例在运行
 2. `SINGLE_INSTANCE_PORT` 是否被其他程序占用
-
-### 配置迁移说明
-
-- `CLAUDE_WORK_ROOT` 已废弃，建议改用 `AGENT_WORK_ROOT`
-- 当前版本仍兼容 `CLAUDE_WORK_ROOT`
-- `CHAT_BINDINGS_FILE` 支持相对文件路径，按进程启动目录解析；使用 PM2 时即按对应 `ecosystem*.config.js` 里的 `cwd` 解析
 
 ### 收不到消息
 

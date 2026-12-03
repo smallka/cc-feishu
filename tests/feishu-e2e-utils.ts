@@ -1,10 +1,8 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
-import path from 'node:path';
 import dotenv from 'dotenv';
 
-loadEnvFile();
+dotenv.config();
 
 const LARK_CLI = resolveLarkCliCommand();
 const REQUIRED_SCOPES = [
@@ -22,12 +20,33 @@ interface CommandResult {
   error?: Error;
 }
 
+export interface RawAuthStatus {
+  ok?: boolean;
+  appId?: string;
+  identity?: string;
+  verified?: boolean;
+  userOpenId?: string;
+  userName?: string;
+  tokenStatus?: string;
+  identities?: {
+    user?: {
+      openId?: string;
+      userName?: string;
+      tokenStatus?: string;
+      available?: boolean;
+      verified?: boolean;
+    };
+  };
+}
+
 export interface AuthStatus {
   appId?: string;
   identity?: string;
   userOpenId?: string;
   userName?: string;
   tokenStatus?: string;
+  userAvailable?: boolean;
+  userVerified?: boolean;
 }
 
 export interface SentMessage {
@@ -57,41 +76,31 @@ interface DataEnvelope<T> {
   data?: T;
 }
 
-function loadEnvFile(): void {
-  const configuredEnvFile = process.env.APP_ENV_FILE?.trim();
-  if (!configuredEnvFile) {
-    return;
+export function resolveLarkCliCommand(platform: NodeJS.Platform = process.platform, env: NodeJS.ProcessEnv = process.env): { command: string; prefixArgs: string[] } {
+  const customBin = env.LARK_CLI_BIN?.trim();
+  if (customBin) {
+    return { command: customBin, prefixArgs: [] };
   }
 
-  const envFile = path.isAbsolute(configuredEnvFile)
-    ? configuredEnvFile
-    : path.resolve(process.cwd(), configuredEnvFile);
-  const result = dotenv.config({
-    path: envFile,
-    override: false,
-  });
-
-  if (result.error) {
-    throw result.error;
-  }
-}
-
-function resolveLarkCliCommand(): { command: string; prefixArgs: string[] } {
-  if (process.env.LARK_CLI_BIN) {
-    return { command: process.env.LARK_CLI_BIN, prefixArgs: [] };
-  }
-
-  if (process.platform === 'win32') {
-    const appData = process.env.APPDATA;
-    if (appData) {
-      const scriptPath = path.join(appData, 'npm', 'node_modules', '@larksuite', 'cli', 'scripts', 'run.js');
-      if (existsSync(scriptPath)) {
-        return { command: process.execPath, prefixArgs: [scriptPath] };
-      }
-    }
+  if (platform === 'win32') {
+    return { command: 'cmd.exe', prefixArgs: ['/d', '/s', '/c', 'lark-cli'] };
   }
 
   return { command: 'lark-cli', prefixArgs: [] };
+}
+
+export function normalizeAuthStatus(raw: RawAuthStatus | DataEnvelope<RawAuthStatus>): AuthStatus {
+  const payload = unwrapData(raw);
+  const user = payload.identities?.user;
+  return {
+    appId: payload.appId,
+    identity: payload.identity,
+    userOpenId: user?.openId ?? payload.userOpenId,
+    userName: user?.userName ?? payload.userName,
+    tokenStatus: user?.tokenStatus ?? payload.tokenStatus,
+    userAvailable: user?.available,
+    userVerified: user?.verified ?? payload.verified,
+  };
 }
 
 export function requireEnv(name: string): string {
@@ -112,14 +121,6 @@ export function optionalIntEnv(name: string, fallback: number): number {
     throw new Error(`${name} 必须是正整数毫秒值`);
   }
   return Math.floor(parsed);
-}
-
-export function requireLarkCliConfigDir(): string {
-  const configDir = process.env.LARKSUITE_CLI_CONFIG_DIR?.trim();
-  if (!configDir) {
-    throw new Error('缺少 LARKSUITE_CLI_CONFIG_DIR；请使用 testbot 专用 lark-cli 配置目录运行 E2E');
-  }
-  return configDir;
 }
 
 function runLarkCli(args: string[], options: { timeoutMs?: number } = {}): Promise<CommandResult> {
@@ -198,19 +199,21 @@ function unwrapData<T>(value: T | DataEnvelope<T>): T {
 }
 
 export async function assertLarkCliReady(): Promise<AuthStatus> {
-  const status = parseJson<AuthStatus>(
-    await runLarkCli(['auth', 'status', '--verify']),
-    'lark-cli auth status --verify',
-  );
+  const status = normalizeAuthStatus(parseJson<RawAuthStatus | DataEnvelope<RawAuthStatus>>(
+    await runLarkCli(['auth', 'status', '--verify', '--json']),
+    'lark-cli auth status --verify --json',
+  ));
 
-  assert.equal(status.identity, 'user', 'lark-cli 需要以 user 身份登录 testbot 应用');
+  assert.equal(status.identity, 'user', 'lark-cli 需要以 user 身份登录当前开发环境对应的飞书应用');
+  assert.notEqual(status.userAvailable, false, 'lark-cli 用户身份当前不可用，请重新 auth login');
+  assert.notEqual(status.userVerified, false, 'lark-cli 用户身份未通过服务端校验，请重新 auth login');
   assert.notEqual(status.tokenStatus, 'expired', 'lark-cli 用户 token 已过期，请重新 auth login');
 
   const check = await runLarkCli(['auth', 'check', '--scope', REQUIRED_SCOPES.join(' ')]);
   if (check.exitCode !== 0) {
     throw new Error([
       'lark-cli 用户授权 scope 不足',
-      `请在 testbot 专用配置目录下执行: lark-cli auth login --scope "${REQUIRED_SCOPES.join(' ')}"`,
+      `请先在当前环境执行: lark-cli auth login --scope "${REQUIRED_SCOPES.join(' ')}"`,
       check.stderr.trim() ? `stderr:\n${check.stderr.trim()}` : '',
       check.stdout.trim() ? `stdout:\n${check.stdout.trim()}` : '',
     ].filter(Boolean).join('\n'));

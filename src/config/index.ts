@@ -47,23 +47,7 @@ const DEFAULT_CODEX_DEVELOPER_INSTRUCTIONS = [
 ].join('\n');
 
 function loadEnvironment(): void {
-  const configuredEnvFile = (process.env.APP_ENV_FILE || '').trim();
-  if (!configuredEnvFile) {
-    dotenv.config();
-    return;
-  }
-
-  const resolvedEnvFile = path.isAbsolute(configuredEnvFile)
-    ? configuredEnvFile
-    : path.resolve(process.cwd(), configuredEnvFile);
-  const result = dotenv.config({
-    path: resolvedEnvFile,
-    override: true,
-  });
-
-  if (result.error) {
-    throw result.error;
-  }
+  dotenv.config();
 }
 
 function resolveAgentProvider(): AgentProvider {
@@ -135,11 +119,6 @@ function resolveAgentWorkRoot(): string {
   const preferred = (process.env.AGENT_WORK_ROOT || '').trim();
   if (preferred) {
     return preferred;
-  }
-
-  const legacy = (process.env.CLAUDE_WORK_ROOT || '').trim();
-  if (legacy) {
-    return legacy;
   }
 
   return process.cwd();

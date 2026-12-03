@@ -5,7 +5,6 @@ import {
   assertLarkCliReady,
   optionalIntEnv,
   requireEnv,
-  requireLarkCliConfigDir,
   sendTextMessage,
   waitForMatchingMessage,
   type ListedMessage,
@@ -50,9 +49,6 @@ async function waitForReset(chatId: string, senderOpenId: string | undefined, st
 async function main(): Promise<void> {
   const chatId = requireEnv('FEISHU_E2E_CHAT_ID');
   const timeoutMs = optionalIntEnv('FEISHU_CODEX_PROMPT_E2E_TIMEOUT_MS', DEFAULT_TIMEOUT_MS);
-  const configDir = requireLarkCliConfigDir();
-
-  console.log(`[E2E] 使用 lark-cli 配置目录: ${configDir}`);
   const status = await assertLarkCliReady();
   console.log(`[E2E] 已登录用户: ${status.userName ?? '(unknown)'} (${status.userOpenId ?? 'unknown open_id'})`);
 

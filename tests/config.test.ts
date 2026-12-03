@@ -48,7 +48,6 @@ async function main(): Promise<void> {
     }, () => {
       withEnv({
         AGENT_WORK_ROOT: 'C:\\work\\preferred-root',
-        CLAUDE_WORK_ROOT: 'C:\\work\\legacy-root',
         CHAT_BINDINGS_FILE: undefined,
         AGENT_IDLE_TTL_MS: undefined,
         AGENT_SESSION_DAY_CUTOFF_HOUR: undefined,
@@ -65,15 +64,6 @@ async function main(): Promise<void> {
         );
         assert.equal((config as any).agent.stalledTaskHeartbeatIntervalMs, 10 * 60 * 1000);
         assert.match((config as any).codex.developerInstructions, /飞书 Bot/);
-      });
-
-      withEnv({
-        AGENT_WORK_ROOT: '',
-        CLAUDE_WORK_ROOT: 'C:\\work\\legacy-root',
-        CHAT_BINDINGS_FILE: undefined,
-      }, () => {
-        const config = loadConfig();
-        assert.equal((config as any).agent.workRoot, 'C:\\work\\legacy-root');
       });
 
       withEnv({
@@ -106,7 +96,6 @@ async function main(): Promise<void> {
       process.chdir(sandboxRoot);
       withEnv({
         AGENT_WORK_ROOT: '',
-        CLAUDE_WORK_ROOT: '',
         CHAT_BINDINGS_FILE: 'data/chat-bindings.json',
       }, () => {
         const config = loadConfig();
@@ -116,32 +105,25 @@ async function main(): Promise<void> {
           path.resolve(sandboxRoot, 'data/chat-bindings.json'),
         );
       });
+    });
 
-      const appEnvFile = path.join(sandboxRoot, '.env.testbot');
-      const defaultEnvFile = path.join(sandboxRoot, '.env');
-      writeFileSync(appEnvFile, [
-        'FEISHU_APP_ID=testbot-app-id',
-        'FEISHU_APP_SECRET=testbot-app-secret',
-        'AGENT_WORK_ROOT=C:\\work\\testbot-root',
-      ].join('\n'), 'utf8');
-      writeFileSync(defaultEnvFile, [
-        'FEISHU_APP_ID=default-app-id',
-        'FEISHU_APP_SECRET=default-app-secret',
-        'AGENT_WORK_ROOT=C:\\work\\default-root',
-      ].join('\n'), 'utf8');
+    const defaultEnvFile = path.join(sandboxRoot, '.env');
+    writeFileSync(defaultEnvFile, [
+      'FEISHU_APP_ID=default-app-id',
+      'FEISHU_APP_SECRET=default-app-secret',
+      'AGENT_WORK_ROOT=C:\\work\\default-root',
+    ].join('\n'), 'utf8');
 
-      process.chdir(sandboxRoot);
-      withEnv({
-        APP_ENV_FILE: '.env.testbot',
-        FEISHU_APP_ID: 'shell-app-id',
-        FEISHU_APP_SECRET: 'shell-app-secret',
-        AGENT_WORK_ROOT: 'C:\\work\\shell-root',
-      }, () => {
-        const config = loadConfig();
-        assert.equal(config.feishu.appId, 'testbot-app-id');
-        assert.equal(config.feishu.appSecret, 'testbot-app-secret');
-        assert.equal((config as any).agent.workRoot, 'C:\\work\\testbot-root');
-      });
+    process.chdir(sandboxRoot);
+    withEnv({
+      FEISHU_APP_ID: undefined,
+      FEISHU_APP_SECRET: undefined,
+      AGENT_WORK_ROOT: undefined,
+    }, () => {
+      const config = loadConfig();
+      assert.equal(config.feishu.appId, 'default-app-id');
+      assert.equal(config.feishu.appSecret, 'default-app-secret');
+      assert.equal((config as any).agent.workRoot, 'C:\\work\\default-root');
     });
 
     console.log('config.test.ts passed');

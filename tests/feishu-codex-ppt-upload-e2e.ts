@@ -5,7 +5,6 @@ import {
   assertLarkCliReady,
   optionalIntEnv,
   requireEnv,
-  requireLarkCliConfigDir,
   sendTextMessage,
   waitForMatchingMessage,
   type ListedMessage,
@@ -35,7 +34,7 @@ function isPptFileDeliveryReply(marker: string, message: ListedMessage): boolean
   const mentionsPpt = /\.pptx\b|PPTX|PPT|幻灯片/.test(content);
   const mentionsFeishuConversation = /飞书会话|飞书群|当前会话|群聊|E2E 飞书会话|FEISHU_E2E_CHAT_ID|chat_id|message_id|消息 ID/.test(content);
   const mentionsDelivery = /上传|已传|发送|已发送|交付|file_key|message_id|消息 ID/.test(content);
-  const mentionsLocalCopy = /本地|local|路径|保留|文件：`?[A-Za-z]:\\/.test(content);
+  const mentionsLocalCopy = /本地|local|路径|保留|文件：`?(?:[A-Za-z]:\\|\/)/.test(content);
   return mentionsPpt && mentionsFeishuConversation && mentionsDelivery && mentionsLocalCopy;
 }
 
@@ -58,9 +57,6 @@ async function waitForReset(chatId: string, senderOpenId: string | undefined, st
 async function main(): Promise<void> {
   const chatId = requireEnv('FEISHU_E2E_CHAT_ID');
   const timeoutMs = optionalIntEnv('FEISHU_CODEX_PPT_UPLOAD_E2E_TIMEOUT_MS', DEFAULT_TIMEOUT_MS);
-  const configDir = requireLarkCliConfigDir();
-
-  console.log(`[E2E] 使用 lark-cli 配置目录: ${configDir}`);
   const status = await assertLarkCliReady();
   console.log(`[E2E] 已登录用户: ${status.userName ?? '(unknown)'} (${status.userOpenId ?? 'unknown open_id'})`);
 

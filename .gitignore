@@ -1,7 +1,6 @@
 # Environment
 .env
 .env.local
-.env.testbot
 
 # Dependencies and build output
 node_modules/
@@ -19,7 +18,6 @@ tmp/
 .claude/settings.local.json
 data/chat-bindings.json
 /apps/typescript/data/chat-bindings.json
-data/chat-bindings.test.json
 data/chat-bindings.cli_*.json
 data/chat-bindings.json.e2e-backup-*
 
@@ -27,7 +25,6 @@ data/chat-bindings.json.e2e-backup-*
 /.vscode/
 /.idea/
 /.worktrees/
-/.lark-cli-testbot/
 /.lark-cli-cli_*/
 
 # Editor noise
