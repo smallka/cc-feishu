@@ -1,5 +1,4 @@
 import type { ActivityEvent, OnActivityCallback } from '../agent/types';
-import type { GeminiApprovalMode } from '../config';
 import logger from '../utils/logger';
 import { GeminiAcpProcess, GeminiAcpProcessExit } from './acp-process';
 import { GeminiAcpRpcClient } from './acp-rpc';
@@ -18,8 +17,8 @@ const ACP_PROTOCOL_VERSION = 1;
 export interface GeminiAcpSessionOptions {
   workingDirectory: string;
   model?: string;
-  approvalMode?: GeminiApprovalMode;
   commandOverride?: string;
+  authMethodId?: string;
   env?: NodeJS.ProcessEnv;
   spawnTarget?: GeminiAcpSpawnTarget;
   startupTimeoutMs?: number;
@@ -62,8 +61,8 @@ interface ActiveTurn {
 export class GeminiAcpSession {
   private readonly workingDirectory: string;
   private readonly model?: string;
-  private readonly approvalMode: GeminiApprovalMode;
   private readonly commandOverride?: string;
+  private readonly authMethodId?: string;
   private readonly env?: NodeJS.ProcessEnv;
   private readonly explicitSpawnTarget?: GeminiAcpSpawnTarget;
   private readonly startupTimeoutMs: number;
@@ -81,9 +80,9 @@ export class GeminiAcpSession {
 
   constructor(options: GeminiAcpSessionOptions) {
     this.workingDirectory = options.workingDirectory;
-    this.model = options.model;
-    this.approvalMode = options.approvalMode ?? 'yolo';
+    this.model = normalizeOptionalString(options.model) ?? undefined;
     this.commandOverride = options.commandOverride;
+    this.authMethodId = normalizeOptionalString(options.authMethodId) ?? undefined;
     this.env = options.env;
     this.explicitSpawnTarget = options.spawnTarget;
     this.startupTimeoutMs = options.startupTimeoutMs ?? STARTUP_RPC_TIMEOUT_MS;
@@ -113,7 +112,6 @@ export class GeminiAcpSession {
       workingDirectory: this.workingDirectory,
       sessionId: this.sessionId,
       model: this.model,
-      approvalMode: this.approvalMode,
       messageLength: text.length,
     });
 
@@ -313,15 +311,12 @@ export class GeminiAcpSession {
   private async startProcessAndSession(onActivity?: OnActivityCallback): Promise<void> {
     this.emitActivity(onActivity, {
       phase: 'starting',
-      reason: 'starting gemini ACP process',
+      reason: 'starting agy ACP process',
       method: 'initialize',
     });
 
     const spawnTarget = this.explicitSpawnTarget ?? resolveGeminiAcpSpawnTarget({
       commandOverride: this.commandOverride,
-      model: this.model,
-      approvalMode: this.approvalMode,
-      skipTrust: true,
     });
 
     const acpProcess = new GeminiAcpProcess({
@@ -336,7 +331,7 @@ export class GeminiAcpSession {
       acpProcess.start();
       const rpcClient = new GeminiAcpRpcClient({
         stdin: acpProcess.stdin,
-        autoApprovePermissions: this.approvalMode !== 'plan',
+        autoApprovePermissions: true,
       });
       this.rpcClient = rpcClient;
 
@@ -371,6 +366,14 @@ export class GeminiAcpSession {
         agentVersion: initResult?.agentInfo?.version,
       });
 
+      if (this.authMethodId) {
+        await rpcClient.request(
+          'authenticate',
+          { methodId: this.authMethodId },
+          this.startupTimeoutMs,
+        );
+      }
+
       const sessionResult = await rpcClient.request<AcpNewSessionResult>(
         'session/new',
         {
@@ -382,11 +385,22 @@ export class GeminiAcpSession {
 
       const sessionId = normalizeOptionalString(sessionResult?.sessionId);
       if (!sessionId) {
-        throw new Error('Gemini ACP session/new did not return a sessionId.');
+        throw new Error('ACP session/new did not return a sessionId.');
+      }
+
+      if (this.model) {
+        await rpcClient.request(
+          'session/set_model',
+          {
+            sessionId,
+            modelId: this.model,
+          },
+          this.startupTimeoutMs,
+        );
       }
 
       this.sessionId = sessionId;
-      if (this.state === 'starting') {
+      if (this.getState() === 'starting') {
         this.state = 'ready';
       }
 
@@ -394,12 +408,12 @@ export class GeminiAcpSession {
         workingDirectory: this.workingDirectory,
         sessionId,
         currentModeId: sessionResult?.modes?.currentModeId,
-        currentModelId: sessionResult?.models?.currentModelId,
+        selectedModelId: this.model ?? sessionResult?.models?.currentModelId,
       });
 
       this.emitActivity(onActivity, {
         phase: 'ready',
-        reason: 'gemini ACP session ready',
+        reason: 'agy ACP session ready',
         method: 'session/new',
         threadId: sessionId,
       });

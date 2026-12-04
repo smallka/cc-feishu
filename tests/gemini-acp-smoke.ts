@@ -65,7 +65,7 @@ function extractLastUserText(body: unknown): string | null {
   return null;
 }
 
-async function startMockGeminiGateway() {
+async function startMockGateway() {
   const recordedRequests: RecordedRequest[] = [];
   let pendingSlowRes: http.ServerResponse | null = null;
 
@@ -149,17 +149,19 @@ async function startMockGeminiGateway() {
 }
 
 async function main(): Promise<void> {
-  const gateway = await startMockGeminiGateway();
-  const workingDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-feishu-gemini-smoke-'));
+  const gateway = await startMockGateway();
+  const workingDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-feishu-agy-smoke-'));
+  const isolatedHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-feishu-agy-home-'));
   const launchConfig = resolveGeminiLaunchConfig();
 
   const session = new GeminiAcpSession({
     workingDirectory,
-    model: 'gemini-2.5-flash',
-    approvalMode: 'yolo',
+    model: 'gemini-4-hydrogen-medium',
     commandOverride: launchConfig.executablePath,
+    authMethodId: 'gemini-api-key',
     env: {
       ...process.env,
+      HOME: isolatedHome,
       GEMINI_API_KEY: 'smoke-dummy-key',
       GOOGLE_GEMINI_BASE_URL: gateway.baseUrl,
     },
@@ -208,6 +210,7 @@ async function main(): Promise<void> {
     await session.close();
     await gateway.close();
     fs.rmSync(workingDirectory, { recursive: true, force: true });
+    fs.rmSync(isolatedHome, { recursive: true, force: true });
   }
 }
 

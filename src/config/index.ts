@@ -4,7 +4,6 @@ import dotenv from 'dotenv';
 loadEnvironment();
 
 export type AgentProvider = 'claude' | 'codex' | 'gemini';
-export type GeminiApprovalMode = 'default' | 'auto_edit' | 'yolo' | 'plan';
 
 interface Config {
   feishu: {
@@ -29,7 +28,6 @@ interface Config {
   };
   gemini: {
     model?: string;
-    approvalMode: GeminiApprovalMode;
   };
   app: {
     env: string;
@@ -62,15 +60,6 @@ function resolveAgentProvider(): AgentProvider {
   }
 
   throw new Error(`Unsupported AGENT_PROVIDER: ${process.env.AGENT_PROVIDER}`);
-}
-
-function resolveGeminiApprovalMode(): GeminiApprovalMode {
-  const rawValue = (process.env.GEMINI_APPROVAL_MODE || 'yolo').trim().toLowerCase();
-  if (rawValue === 'default' || rawValue === 'auto_edit' || rawValue === 'yolo' || rawValue === 'plan') {
-    return rawValue;
-  }
-
-  throw new Error(`Invalid GEMINI_APPROVAL_MODE: ${process.env.GEMINI_APPROVAL_MODE}`);
 }
 
 function parsePositiveInt(name: string, fallback: number): number {
@@ -187,7 +176,6 @@ const config: Config = {
   },
   gemini: {
     model: process.env.GEMINI_MODEL?.trim() || undefined,
-    approvalMode: resolveGeminiApprovalMode(),
   },
   app: {
     env: process.env.NODE_ENV || 'development',

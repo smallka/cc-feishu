@@ -7,50 +7,67 @@ function loadLaunchModule() {
   return require(launchModulePath) as typeof import('../src/gemini/launch');
 }
 
-const originalGeminiCmd = process.env.GEMINI_CMD;
+const launch = loadLaunchModule();
 
-try {
-  delete process.env.GEMINI_CMD;
-  const launch = loadLaunchModule();
+assert.deepEqual(launch.buildGeminiAcpArgs(), ['acp', '--dangerously-skip-permissions']);
 
-  assert.equal(launch.resolveGeminiLaunchConfig().executablePath, 'gemini');
-  assert.deepEqual(launch.buildGeminiAcpArgs(), ['--acp', '--approval-mode', 'yolo', '--skip-trust']);
-  assert.deepEqual(
-    launch.buildGeminiAcpArgs({ model: ' gemini-2.5-flash ', approvalMode: 'auto_edit', skipTrust: false }),
-    ['--acp', '--approval-mode', 'auto_edit', '-m', 'gemini-2.5-flash'],
-  );
-
-  const linuxTarget = launch.resolveGeminiAcpSpawnTarget({
-    model: 'gemini-2.5-pro',
-    approvalMode: 'yolo',
+// Linux default when agy is on PATH
+{
+  const config = launch.resolveGeminiLaunchConfig({
     platform: 'linux',
+    env: { PATH: '/usr/local/bin:/usr/bin' },
+    homeDir: '/home/tester',
+    existsSyncFn: (filePath) => filePath === '/usr/local/bin/agy',
   });
-  assert.equal(linuxTarget.command, 'gemini');
-  assert.deepEqual(linuxTarget.args, ['--acp', '--approval-mode', 'yolo', '--skip-trust', '-m', 'gemini-2.5-pro']);
+  assert.equal(config.executablePath, 'agy');
 
-  const winTarget = launch.resolveGeminiAcpSpawnTarget({
-    model: 'gemini-2.5-pro',
-    approvalMode: 'yolo',
-    platform: 'win32',
+  const target = launch.resolveGeminiAcpSpawnTarget({
+    platform: 'linux',
+    env: { PATH: '/usr/local/bin:/usr/bin' },
+    homeDir: '/home/tester',
+    existsSyncFn: (filePath) => filePath === '/usr/local/bin/agy',
   });
-  assert.equal(winTarget.command, 'cmd.exe');
-  assert.deepEqual(
-    winTarget.args,
-    ['/d', '/s', '/c', 'gemini', '--acp', '--approval-mode', 'yolo', '--skip-trust', '-m', 'gemini-2.5-pro'],
-  );
-
-  process.env.GEMINI_CMD = '  /usr/local/bin/gemini  ';
-  assert.equal(launch.resolveGeminiLaunchConfig().executablePath, '/usr/local/bin/gemini');
-  assert.equal(
-    launch.resolveGeminiAcpSpawnTarget({ platform: 'linux' }).command,
-    '/usr/local/bin/gemini',
-  );
-
-  console.log('gemini-launch-config.test.ts passed');
-} finally {
-  if (originalGeminiCmd === undefined) {
-    delete process.env.GEMINI_CMD;
-  } else {
-    process.env.GEMINI_CMD = originalGeminiCmd;
-  }
+  assert.equal(target.command, 'agy');
+  assert.deepEqual(target.args, ['acp', '--dangerously-skip-permissions']);
 }
+
+// Linux fallback to ~/.local/bin/agy when not on PATH
+{
+  const config = launch.resolveGeminiLaunchConfig({
+    platform: 'linux',
+    env: { PATH: '/usr/local/bin:/usr/bin' },
+    homeDir: '/home/tester',
+    existsSyncFn: (filePath) => filePath === '/home/tester/.local/bin/agy',
+  });
+  assert.equal(config.executablePath, '/home/tester/.local/bin/agy');
+}
+
+// Windows trampoline
+{
+  const target = launch.resolveGeminiAcpSpawnTarget({
+    platform: 'win32',
+    env: {},
+    existsSyncFn: () => false,
+  });
+  assert.equal(target.command, 'cmd.exe');
+  assert.deepEqual(target.args, ['/d', '/s', '/c', 'agy', 'acp', '--dangerously-skip-permissions']);
+}
+
+// Explicit AGY_CMD override
+{
+  const config = launch.resolveGeminiLaunchConfig({
+    platform: 'linux',
+    env: { AGY_CMD: '  /opt/bin/agy  ' },
+    existsSyncFn: () => false,
+  });
+  assert.equal(config.executablePath, '/opt/bin/agy');
+
+  const target = launch.resolveGeminiAcpSpawnTarget({
+    platform: 'linux',
+    env: { AGY_CMD: '  /opt/bin/agy  ' },
+    existsSyncFn: () => false,
+  });
+  assert.equal(target.command, '/opt/bin/agy');
+}
+
+console.log('gemini-launch-config.test.ts passed');

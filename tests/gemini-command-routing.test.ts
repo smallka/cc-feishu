@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 process.env.FEISHU_APP_ID = process.env.FEISHU_APP_ID || 'test-app-id';
 process.env.FEISHU_APP_SECRET = process.env.FEISHU_APP_SECRET || 'test-app-secret';
 process.env.FEISHU_ALLOWED_OPEN_IDS = 'ou_admin';
-process.env.GEMINI_MODEL = 'gemini-2.5-flash';
+process.env.GEMINI_MODEL = 'gemini-4-neon-high';
 
 const {
   handleMessageCommand,
@@ -47,7 +47,7 @@ async function main(): Promise<void> {
     const agentMenuCard = cardMessages.at(-1) ?? '';
     assert.match(agentMenuCard, /\*\*1\.\*\* Claude/);
     assert.match(agentMenuCard, /\*\*2\.\*\* Codex/);
-    assert.match(agentMenuCard, /\*\*3\.\*\* Gemini（模型: gemini-2\.5-flash）/);
+    assert.match(agentMenuCard, /\*\*3\.\*\* Gemini（模型: gemini-4-neon-high）/);
 
     // 2. Selecting "3" switches chat provider to gemini and notes /resume is unsupported
     const switchResult = await handleMessageCommand(createTask(chatId, '3'), {
@@ -58,7 +58,7 @@ async function main(): Promise<void> {
     assert.equal(chatManager.supportsSessionResume(chatId), false);
     const switchNotice = textMessages.at(-1) ?? '';
     assert.match(switchNotice, /已切换 agent: gemini/);
-    assert.match(switchNotice, /模型: gemini-2\.5-flash/);
+    assert.match(switchNotice, /模型: gemini-4-neon-high/);
     assert.match(switchNotice, /该 agent 暂不支持 \/resume。/);
 
     // 3. /help reflects /resume unsupported for gemini

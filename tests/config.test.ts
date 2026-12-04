@@ -95,28 +95,18 @@ async function main(): Promise<void> {
 
       withEnv({
         AGENT_PROVIDER: 'gemini',
-        GEMINI_MODEL: ' gemini-2.5-flash ',
-        GEMINI_APPROVAL_MODE: undefined,
+        GEMINI_MODEL: ' gemini-4-neon-high ',
       }, () => {
         const config = loadConfig();
         assert.equal(config.agent.provider, 'gemini');
-        assert.equal(config.gemini.model, 'gemini-2.5-flash');
-        assert.equal(config.gemini.approvalMode, 'yolo');
+        assert.equal(config.gemini.model, 'gemini-4-neon-high');
       });
 
       withEnv({
-        GEMINI_APPROVAL_MODE: 'auto_edit',
         GEMINI_MODEL: '   ',
       }, () => {
         const config = loadConfig();
         assert.equal(config.gemini.model, undefined);
-        assert.equal(config.gemini.approvalMode, 'auto_edit');
-      });
-
-      withEnv({
-        GEMINI_APPROVAL_MODE: 'invalid_mode',
-      }, () => {
-        assert.throws(() => loadConfig(), /Invalid GEMINI_APPROVAL_MODE/);
       });
 
       process.chdir(sandboxRoot);

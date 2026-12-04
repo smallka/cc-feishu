@@ -31,7 +31,6 @@ export class GeminiAgent implements ChatAgent {
     this.session = new GeminiAcpSession({
       workingDirectory: cwd,
       model: config.gemini.model,
-      approvalMode: config.gemini.approvalMode,
       commandOverride: launchConfig.executablePath,
     });
 
@@ -40,7 +39,6 @@ export class GeminiAgent implements ChatAgent {
       agentId: this.agentId,
       cwd,
       model: config.gemini.model,
-      approvalMode: config.gemini.approvalMode,
       executablePath: launchConfig.executablePath,
       requestedResumeSessionId: resumeSessionId,
       resumeSupported: false,

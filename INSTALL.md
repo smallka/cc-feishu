@@ -7,7 +7,7 @@
 - 所需 Agent 已可用
   - 使用 Codex 时，需要本机可执行 `codex`
   - 使用 Claude 时，需要本机可执行 `claude`
-  - 使用 Gemini 时，需要本机可执行 `gemini`（`@google/gemini-cli`）
+  - 使用 Gemini 时，需要本机可执行 `agy`（Antigravity CLI）并已完成 Google 账号登录
 
 ## 安装步骤
 
@@ -175,11 +175,8 @@ pm2 stop cc-feishu-ts
 | `CODEX_MODEL` | 飞书机器人新建和恢复 Codex 会话时使用的模型 | 沿用 Codex 默认值 |
 | `CODEX_CMD` | 显式指定 Codex 可执行文件路径 | `codex` |
 | `CODEX_DEVELOPER_INSTRUCTIONS` | Codex 新会话基础 developer instructions；设为空白可禁用默认飞书 Bot 上下文 | 内置飞书 Bot 上下文 |
-| `GEMINI_MODEL` | 飞书机器人新建 Gemini 会话时使用的模型 | 沿用 Gemini CLI 默认值 |
-| `GEMINI_APPROVAL_MODE` | Gemini CLI ACP 模式审批策略（`default` / `auto_edit` / `yolo` / `plan`） | `yolo` |
-| `GEMINI_CMD` | 显式指定 Gemini CLI 可执行文件路径 | `gemini` |
-| `GEMINI_API_KEY` | 可选：非登录态 API Key（透传给 `gemini --acp`） | 空 |
-| `GOOGLE_GEMINI_BASE_URL` | 可选：自定义 Gemini 原生接口/中转站地址（透传给 `gemini --acp`） | 空 |
+| `GEMINI_MODEL` | 飞书机器人新建 Gemini（`agy`）会话时指定的模型 ID（可通过 `agy models` 查看） | 沿用 `agy` 默认值 |
+| `AGY_CMD` | 显式指定 Antigravity CLI（`agy`）可执行文件路径 | `agy` |
 | `SINGLE_INSTANCE_PORT` | 本地启动锁端口 | `8652` |
 | `NODE_ENV` | 运行环境 | `development` |
 | `LOG_LEVEL` | 日志级别 | `info` |

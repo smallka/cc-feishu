@@ -1,7 +1,16 @@
-import type { GeminiApprovalMode } from '../config';
+import { existsSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 export interface GeminiLaunchConfig {
   executablePath: string;
+}
+
+export interface GeminiLaunchResolveOptions {
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  homeDir?: string;
+  existsSyncFn?: (filePath: string) => boolean;
 }
 
 export interface GeminiAcpSpawnTarget {
@@ -10,53 +19,50 @@ export interface GeminiAcpSpawnTarget {
   launchDescription: string;
 }
 
-export interface GeminiAcpSpawnOptions {
+export interface GeminiAcpSpawnOptions extends GeminiLaunchResolveOptions {
   commandOverride?: string;
-  model?: string;
-  approvalMode?: GeminiApprovalMode;
-  skipTrust?: boolean;
-  platform?: NodeJS.Platform;
 }
 
-export function resolveGeminiLaunchConfig(): GeminiLaunchConfig {
-  const geminiCmd = readGeminiCommandOverride();
+export function resolveGeminiLaunchConfig(
+  options: GeminiLaunchResolveOptions = {},
+): GeminiLaunchConfig {
+  const env = options.env ?? process.env;
+  const agyCmd = readAgyCommandOverride(env);
+  if (agyCmd) {
+    return {
+      executablePath: agyCmd,
+    };
+  }
+
+  const platform = options.platform ?? process.platform;
+  const checkExists = options.existsSyncFn ?? existsSync;
+
+  if (platform !== 'win32') {
+    if (!isExecutableOnPath('agy', env.PATH, checkExists)) {
+      const localBinCandidate = path.posix.join(options.homeDir ?? os.homedir(), '.local', 'bin', 'agy');
+      if (checkExists(localBinCandidate)) {
+        return {
+          executablePath: localBinCandidate,
+        };
+      }
+    }
+  }
+
   return {
-    executablePath: geminiCmd ?? 'gemini',
+    executablePath: 'agy',
   };
 }
 
-export function buildGeminiAcpArgs(options: {
-  model?: string;
-  approvalMode?: GeminiApprovalMode;
-  skipTrust?: boolean;
-} = {}): string[] {
-  const args = [
-    '--acp',
-    '--approval-mode',
-    options.approvalMode ?? 'yolo',
-  ];
-
-  if (options.skipTrust !== false) {
-    args.push('--skip-trust');
-  }
-
-  const normalizedModel = options.model?.trim();
-  if (normalizedModel) {
-    args.push('-m', normalizedModel);
-  }
-
-  return args;
+export function buildGeminiAcpArgs(): string[] {
+  return ['acp', '--dangerously-skip-permissions'];
 }
 
 export function resolveGeminiAcpSpawnTarget(
   options: GeminiAcpSpawnOptions = {},
 ): GeminiAcpSpawnTarget {
-  const executablePath = options.commandOverride?.trim() || resolveGeminiLaunchConfig().executablePath;
-  const acpArgs = buildGeminiAcpArgs({
-    model: options.model,
-    approvalMode: options.approvalMode,
-    skipTrust: options.skipTrust,
-  });
+  const executablePath = options.commandOverride?.trim()
+    || resolveGeminiLaunchConfig(options).executablePath;
+  const acpArgs = buildGeminiAcpArgs();
   const platform = options.platform ?? process.platform;
   const argsDisplay = acpArgs.join(' ');
 
@@ -75,12 +81,35 @@ export function resolveGeminiAcpSpawnTarget(
   };
 }
 
-function readGeminiCommandOverride(): string | null {
-  const rawCommand = process.env.GEMINI_CMD;
+function readAgyCommandOverride(env: NodeJS.ProcessEnv): string | null {
+  const rawCommand = env.AGY_CMD;
   if (!rawCommand) {
     return null;
   }
 
   const trimmedCommand = rawCommand.trim();
   return trimmedCommand ? trimmedCommand : null;
+}
+
+function isExecutableOnPath(
+  executableName: string,
+  rawPath: string | undefined,
+  checkExists: (filePath: string) => boolean,
+): boolean {
+  if (!rawPath) {
+    return false;
+  }
+
+  for (const dir of rawPath.split(':')) {
+    const normalizedDir = dir.trim();
+    if (!normalizedDir) {
+      continue;
+    }
+
+    if (checkExists(path.posix.join(normalizedDir, executableName))) {
+      return true;
+    }
+  }
+
+  return false;
 }

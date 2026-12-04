@@ -55,6 +55,15 @@ export interface AcpNewSessionParams {
   mcpServers: unknown[];
 }
 
+export interface AcpAuthenticateParams {
+  methodId: string;
+}
+
+export interface AcpSetModelParams {
+  sessionId: string;
+  modelId: string;
+}
+
 export interface AcpNewSessionResult {
   sessionId?: string;
   modes?: {
