@@ -34,6 +34,32 @@ export interface AgentModelOption {
   description?: string;
 }
 
+export interface AgentModeOption {
+  modeId: string;
+  name: string;
+  description?: string;
+}
+
+export interface AgentConfigSelectOption {
+  value: string;
+  name: string;
+  description?: string;
+}
+
+export interface AgentSlashCommand {
+  name: string;
+  description?: string;
+}
+
+export interface AgentUsageSnapshot {
+  contextUsed?: number;
+  contextSize?: number;
+  lastInputTokens?: number;
+  lastOutputTokens?: number;
+  lastTotalTokens?: number;
+  totalTokens?: number;
+}
+
 export interface ChatAgent {
   sendMessage(text: string, options?: SendMessageOptions): Promise<void>;
   interrupt(): boolean;
@@ -46,8 +72,18 @@ export interface ChatAgent {
   isRunning?(): boolean;
   listSessions?(cwd?: string): Promise<SessionSummary[]>;
   getAvailableModels?(): Promise<AgentModelOption[]>;
+  getModelFamilyOptions?(): Promise<AgentConfigSelectOption[]>;
+  getCurrentModelFamily?(): string | undefined;
   getCurrentModel?(): string | undefined;
   setModel?(modelId: string): Promise<void>;
+  getAvailableModes?(): Promise<AgentModeOption[]>;
+  getCurrentMode?(): string | undefined;
+  setMode?(modeId: string): Promise<void>;
+  getAvailableThoughtLevels?(): Promise<AgentConfigSelectOption[]>;
+  getCurrentThoughtLevel?(): string | undefined;
+  setThoughtLevel?(level: string): Promise<void>;
+  getAvailableCommands?(): AgentSlashCommand[];
+  getUsage?(): AgentUsageSnapshot | null;
   onResponse(callback: OnResponseCallback): void;
   onError(callback: OnErrorCallback): void;
   getStartTime(): number;

@@ -1,11 +1,20 @@
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import type { SessionSummary } from '../agent/session-history';
-import type { ActivityEvent, AgentModelOption, OnActivityCallback } from '../agent/types';
+import type {
+  ActivityEvent,
+  AgentConfigSelectOption,
+  AgentModeOption,
+  AgentModelOption,
+  AgentSlashCommand,
+  AgentUsageSnapshot,
+  OnActivityCallback,
+} from '../agent/types';
 import logger from '../utils/logger';
 import { AgyAcpProcess, AgyAcpProcessExit } from './acp-process';
 import { AgyAcpRpcClient } from './acp-rpc';
 import {
+  AcpConfigOption,
   AcpInitializeResult,
   AcpNewSessionResult,
   AcpPromptBlock,
@@ -13,6 +22,7 @@ import {
   AcpSessionMeta,
   AcpSessionUpdateParams,
   AcpSessionUpdatePayload,
+  AcpSetConfigOptionResult,
 } from './acp-types';
 import {
   AgyAuthError,
@@ -26,8 +36,12 @@ import {
 import { AgyAcpSpawnTarget, resolveAgyAcpSpawnTarget } from './launch';
 import {
   listAllAcpSessions,
+  normalizeAcpCommands,
+  normalizeAcpConfigSelectOptions,
   normalizeAcpModels,
-  setCachedAgyAvailableModels,
+  normalizeAcpModes,
+  readAcpConfigCurrentValue,
+  setCachedAgyCatalogSnapshot,
 } from './session-history';
 
 export {
@@ -55,6 +69,8 @@ const IMAGE_EXTENSION_MIME_MAP: Record<string, string> = {
 export interface AgyAcpSessionOptions {
   workingDirectory: string;
   model?: string;
+  mode?: string;
+  thoughtLevel?: string;
   resumeSessionId?: string;
   commandOverride?: string;
   /** Optional ACP authenticate methodId (used by local mock smoke tests without OAuth). */
@@ -103,8 +119,17 @@ export class AgyAcpSession {
   private readonly startupRetries: number;
 
   private model?: string;
+  private mode?: string;
+  private thoughtLevel?: string;
   private currentModelId?: string;
+  private currentModelFamily?: string;
+  private currentModeId?: string;
+  private currentThoughtLevel?: string;
   private availableModels: AgentModelOption[] = [];
+  private availableModes: AgentModeOption[] = [];
+  private configOptions: AcpConfigOption[] = [];
+  private availableCommands: AgentSlashCommand[] = [];
+  private usage: AgentUsageSnapshot = {};
   private acpProcess: AgyAcpProcess | null = null;
   private rpcClient: AgyAcpRpcClient | null = null;
   private unsubscribeLines: (() => void) | null = null;
@@ -119,6 +144,8 @@ export class AgyAcpSession {
   constructor(options: AgyAcpSessionOptions) {
     this.workingDirectory = options.workingDirectory;
     this.model = normalizeOptionalString(options.model) ?? undefined;
+    this.mode = normalizeOptionalString(options.mode) ?? undefined;
+    this.thoughtLevel = normalizeOptionalString(options.thoughtLevel) ?? undefined;
     this.resumeSessionId = normalizeOptionalString(options.resumeSessionId) ?? undefined;
     this.commandOverride = options.commandOverride;
     this.authMethodId = normalizeOptionalString(options.authMethodId) ?? undefined;
@@ -160,7 +187,9 @@ export class AgyAcpSession {
     logger.info('[AgyAcpSession] Sending message via ACP', {
       workingDirectory: this.workingDirectory,
       sessionId: this.sessionId,
-      model: this.currentModelId ?? this.model,
+      model: this.getCurrentModelId(),
+      mode: this.getCurrentModeId(),
+      thoughtLevel: this.getCurrentThoughtLevel(),
       messageLength: text.length,
       imageCount: options?.imagePaths?.length ?? 0,
     });
@@ -191,8 +220,52 @@ export class AgyAcpSession {
     return [...this.availableModels];
   }
 
+  async getModelFamilyOptions(): Promise<AgentConfigSelectOption[]> {
+    await this.ensureStarted();
+    return normalizeAcpConfigSelectOptions(this.configOptions, 'model');
+  }
+
+  getCurrentModelFamily(): string | undefined {
+    return this.currentModelFamily;
+  }
+
   getCurrentModelId(): string | undefined {
-    return this.currentModelId ?? this.model;
+    return this.currentModelId ?? this.currentModelFamily ?? this.model;
+  }
+
+  async getAvailableModes(): Promise<AgentModeOption[]> {
+    await this.ensureStarted();
+    return [...this.availableModes];
+  }
+
+  getCurrentModeId(): string | undefined {
+    return this.currentModeId ?? this.mode;
+  }
+
+  async getAvailableThoughtLevels(): Promise<AgentConfigSelectOption[]> {
+    await this.ensureStarted();
+    return normalizeAcpConfigSelectOptions(this.configOptions, 'thought_level');
+  }
+
+  getCurrentThoughtLevel(): string | undefined {
+    return this.currentThoughtLevel ?? this.thoughtLevel;
+  }
+
+  getAvailableCommands(): AgentSlashCommand[] {
+    return [...this.availableCommands];
+  }
+
+  getUsage(): AgentUsageSnapshot | null {
+    if (
+      this.usage.contextUsed === undefined
+      && this.usage.contextSize === undefined
+      && this.usage.lastTotalTokens === undefined
+      && this.usage.totalTokens === undefined
+    ) {
+      return null;
+    }
+
+    return { ...this.usage };
   }
 
   async setModel(modelId: string): Promise<void> {
@@ -201,19 +274,30 @@ export class AgyAcpSession {
       throw new Error('Model ID cannot be empty.');
     }
 
-    if (this.state === 'closing' || this.state === 'closed' || this.state === 'broken') {
-      throw new Error(`Cannot change model from state "${this.state}".`);
-    }
+    this.assertMutableState('切换模型');
 
-    if (this.state === 'turn-active' || Boolean(this.inFlightPromise)) {
-      throw new Error('当前有任务正在执行，请等待任务完成或先 /stop 后再切换模型。');
-    }
+    const modelFamilies = normalizeAcpConfigSelectOptions(this.configOptions, 'model');
+    const isModelFamily = modelFamilies.some((item) => item.value === normalized);
+    const isFlatModel = this.availableModels.some((item) => item.modelId === normalized);
 
-    if (this.availableModels.length > 0 && !this.availableModels.some((item) => item.modelId === normalized)) {
+    if (
+      (this.availableModels.length > 0 || modelFamilies.length > 0)
+      && !isModelFamily
+      && !isFlatModel
+    ) {
       throw new AgyInvalidModelError(normalized);
     }
 
     if (this.rpcClient && this.sessionId) {
+      if (isModelFamily) {
+        const res = await this.requestSetConfigOption(this.rpcClient, this.sessionId, 'model', normalized);
+        this.applyConfigOptions(res?.configOptions);
+        this.currentModelFamily = readAcpConfigCurrentValue(this.configOptions, 'model') ?? normalized;
+        this.syncDerivedModelId();
+        this.model = this.currentModelId ?? normalized;
+        return;
+      }
+
       try {
         await this.rpcClient.request(
           'session/set_model',
@@ -236,6 +320,61 @@ export class AgyAcpSession {
 
     this.model = normalized;
     this.currentModelId = normalized;
+  }
+
+  async setMode(modeId: string): Promise<void> {
+    const normalized = normalizeOptionalString(modeId);
+    if (!normalized) {
+      throw new Error('Mode ID cannot be empty.');
+    }
+
+    this.assertMutableState('切换执行模式');
+
+    if (this.availableModes.length > 0 && !this.availableModes.some((item) => item.modeId === normalized)) {
+      const valid = this.availableModes.map((item) => item.modeId).join(' / ');
+      throw new Error(`不支持的模式 "${normalized}"，可选模式: ${valid}`);
+    }
+
+    if (this.rpcClient && this.sessionId) {
+      await this.rpcClient.request(
+        'session/set_mode',
+        {
+          sessionId: this.sessionId,
+          modeId: normalized,
+        },
+        this.startupTimeoutMs,
+      );
+    }
+
+    this.mode = normalized;
+    this.currentModeId = normalized;
+  }
+
+  async setThoughtLevel(level: string): Promise<void> {
+    const normalized = normalizeOptionalString(level)?.toLowerCase();
+    if (!normalized) {
+      throw new Error('思考强度不能为空。');
+    }
+
+    this.assertMutableState('切换思考强度');
+
+    const availableLevels = normalizeAcpConfigSelectOptions(this.configOptions, 'thought_level');
+    if (availableLevels.length > 0 && !availableLevels.some((item) => item.value === normalized)) {
+      const valid = availableLevels.map((item) => item.value).join(' / ');
+      throw new Error(`当前模型不支持思考强度 "${normalized}"，可选值: ${valid}`);
+    }
+
+    if (this.rpcClient && this.sessionId) {
+      const res = await this.requestSetConfigOption(this.rpcClient, this.sessionId, 'thought_level', normalized);
+      this.applyConfigOptions(res?.configOptions);
+      this.currentThoughtLevel = readAcpConfigCurrentValue(this.configOptions, 'thought_level') ?? normalized;
+      this.syncDerivedModelId();
+      this.thoughtLevel = this.currentThoughtLevel;
+      return;
+    }
+
+    this.thoughtLevel = normalized;
+    this.currentThoughtLevel = normalized;
   }
 
   interrupt(): boolean {
@@ -287,6 +426,16 @@ export class AgyAcpSession {
 
   private isClosingOrClosed(): boolean {
     return this.state === 'closing' || this.state === 'closed';
+  }
+
+  private assertMutableState(actionLabel: string): void {
+    if (this.state === 'closing' || this.state === 'closed' || this.state === 'broken') {
+      throw new Error(`Cannot ${actionLabel} from state "${this.state}".`);
+    }
+
+    if (this.state === 'turn-active' || Boolean(this.inFlightPromise)) {
+      throw new Error(`当前有任务正在执行，请等待任务完成或先 /stop 后再${actionLabel}。`);
+    }
   }
 
   async close(): Promise<void> {
@@ -346,6 +495,8 @@ export class AgyAcpSession {
         sessionId: this.sessionId,
         prompt: promptBlocks,
       });
+
+      this.recordPromptUsage(promptResult?.usage);
 
       const stopReason = normalizeOptionalString(promptResult?.stopReason) ?? 'end_turn';
 
@@ -541,30 +692,81 @@ export class AgyAcpSession {
       }
 
       this.availableModels = normalizeAcpModels(sessionResult?.models?.availableModels);
-      setCachedAgyAvailableModels(this.availableModels, this.commandOverride);
+      this.availableModes = normalizeAcpModes(sessionResult?.modes?.availableModes);
       this.currentModelId = normalizeOptionalString(sessionResult?.models?.currentModelId) ?? undefined;
+      this.currentModeId = normalizeOptionalString(sessionResult?.modes?.currentModeId) ?? undefined;
+      this.applyConfigOptions(sessionResult?.configOptions);
 
-      if (this.model && this.model !== this.currentModelId) {
-        if (this.availableModels.length > 0 && !this.availableModels.some((item) => item.modelId === this.model)) {
+      setCachedAgyCatalogSnapshot({
+        models: this.availableModels,
+        modelFamilies: normalizeAcpConfigSelectOptions(this.configOptions, 'model'),
+        modes: this.availableModes,
+        thoughtLevels: normalizeAcpConfigSelectOptions(this.configOptions, 'thought_level'),
+        ...(this.availableCommands.length > 0 ? { commands: this.availableCommands } : {}),
+      }, this.commandOverride);
+
+      if (this.model && this.model !== this.currentModelId && this.model !== this.currentModelFamily) {
+        const modelFamilies = normalizeAcpConfigSelectOptions(this.configOptions, 'model');
+        const isModelFamily = modelFamilies.some((item) => item.value === this.model);
+        const isFlatModel = this.availableModels.some((item) => item.modelId === this.model);
+
+        if ((this.availableModels.length > 0 || modelFamilies.length > 0) && !isModelFamily && !isFlatModel) {
           throw new AgyInvalidModelError(this.model);
         }
 
-        try {
+        if (isModelFamily) {
+          const res = await this.requestSetConfigOption(rpcClient, sessionId, 'model', this.model);
+          this.applyConfigOptions(res?.configOptions);
+          this.currentModelFamily = readAcpConfigCurrentValue(this.configOptions, 'model') ?? this.model;
+          this.syncDerivedModelId();
+        } else {
+          try {
+            await rpcClient.request(
+              'session/set_model',
+              {
+                sessionId,
+                modelId: this.model,
+              },
+              this.startupTimeoutMs,
+            );
+          } catch (error) {
+            if (isAcpInvalidModelError(error)) {
+              throw new AgyInvalidModelError(this.model, asError(error, 'invalid model').message);
+            }
+            throw error;
+          }
+          this.currentModelId = this.model;
+        }
+      }
+
+      if (this.thoughtLevel && this.thoughtLevel !== this.currentThoughtLevel) {
+        const availableLevels = normalizeAcpConfigSelectOptions(this.configOptions, 'thought_level');
+        if (availableLevels.length === 0 || availableLevels.some((item) => item.value === this.thoughtLevel)) {
+          const res = await this.requestSetConfigOption(rpcClient, sessionId, 'thought_level', this.thoughtLevel);
+          this.applyConfigOptions(res?.configOptions);
+          this.currentThoughtLevel = readAcpConfigCurrentValue(this.configOptions, 'thought_level') ?? this.thoughtLevel;
+          this.syncDerivedModelId();
+        } else {
+          logger.warn('[AgyAcpSession] Configured thoughtLevel unsupported by selected model; keeping model default', {
+            workingDirectory: this.workingDirectory,
+            requestedThoughtLevel: this.thoughtLevel,
+            availableThoughtLevels: availableLevels.map((item) => item.value),
+          });
+        }
+      }
+
+      if (this.mode && this.mode !== this.currentModeId) {
+        if (this.availableModes.length === 0 || this.availableModes.some((item) => item.modeId === this.mode)) {
           await rpcClient.request(
-            'session/set_model',
+            'session/set_mode',
             {
               sessionId,
-              modelId: this.model,
+              modeId: this.mode,
             },
             this.startupTimeoutMs,
           );
-        } catch (error) {
-          if (isAcpInvalidModelError(error)) {
-            throw new AgyInvalidModelError(this.model, asError(error, 'invalid model').message);
-          }
-          throw error;
+          this.currentModeId = this.mode;
         }
-        this.currentModelId = this.model;
       }
 
       this.sessionId = sessionId;
@@ -576,8 +778,10 @@ export class AgyAcpSession {
         workingDirectory: this.workingDirectory,
         sessionId,
         resumed,
-        currentModeId: sessionResult?.modes?.currentModeId,
+        currentModeId: this.currentModeId,
         selectedModelId: this.currentModelId,
+        selectedModelFamily: this.currentModelFamily,
+        selectedThoughtLevel: this.currentThoughtLevel,
         availableModelCount: this.availableModels.length,
       });
 
@@ -591,6 +795,98 @@ export class AgyAcpSession {
       const normalizedError = normalizeStartupError(error, acpProcess.getStderrTail());
       await this.abortFailedStart(acpProcess, normalizedError);
       throw normalizedError;
+    }
+  }
+
+  private async requestSetConfigOption(
+    rpcClient: AgyAcpRpcClient,
+    sessionId: string,
+    configId: string,
+    value: string,
+  ): Promise<AcpSetConfigOptionResult> {
+    try {
+      return await rpcClient.request<AcpSetConfigOptionResult>(
+        'session/set_config_option',
+        {
+          sessionId,
+          configId,
+          value,
+        },
+        this.startupTimeoutMs,
+      );
+    } catch (error) {
+      if (configId === 'model' && isAcpInvalidModelError(error)) {
+        throw new AgyInvalidModelError(value, asError(error, 'invalid model').message);
+      }
+      throw error;
+    }
+  }
+
+  private applyConfigOptions(configOptions: AcpConfigOption[] | undefined): void {
+    if (!Array.isArray(configOptions) || configOptions.length === 0) {
+      return;
+    }
+
+    this.configOptions = configOptions;
+    const modelFamily = readAcpConfigCurrentValue(configOptions, 'model');
+    if (modelFamily) {
+      this.currentModelFamily = modelFamily;
+    }
+    const thoughtLevel = readAcpConfigCurrentValue(configOptions, 'thought_level');
+    if (thoughtLevel) {
+      this.currentThoughtLevel = thoughtLevel;
+    }
+    const modeId = readAcpConfigCurrentValue(configOptions, 'mode');
+    if (modeId) {
+      this.currentModeId = modeId;
+    }
+
+    setCachedAgyCatalogSnapshot({
+      modelFamilies: normalizeAcpConfigSelectOptions(configOptions, 'model'),
+      thoughtLevels: normalizeAcpConfigSelectOptions(configOptions, 'thought_level'),
+    }, this.commandOverride);
+  }
+
+  private syncDerivedModelId(): void {
+    if (!this.currentModelFamily) {
+      return;
+    }
+
+    if (this.currentThoughtLevel) {
+      const composite = `${this.currentModelFamily}-${this.currentThoughtLevel}`;
+      if (this.availableModels.some((item) => item.modelId === composite)) {
+        this.currentModelId = composite;
+        return;
+      }
+    }
+
+    this.currentModelId = this.currentModelFamily;
+  }
+
+  private recordPromptUsage(promptUsage: AcpPromptResult['usage']): void {
+    if (!promptUsage) {
+      return;
+    }
+
+    const inputTokens = typeof promptUsage.inputTokens === 'number' && Number.isFinite(promptUsage.inputTokens)
+      ? promptUsage.inputTokens
+      : undefined;
+    const outputTokens = typeof promptUsage.outputTokens === 'number' && Number.isFinite(promptUsage.outputTokens)
+      ? promptUsage.outputTokens
+      : undefined;
+    const totalTokens = typeof promptUsage.totalTokens === 'number' && Number.isFinite(promptUsage.totalTokens)
+      ? promptUsage.totalTokens
+      : (inputTokens !== undefined && outputTokens !== undefined ? inputTokens + outputTokens : undefined);
+
+    if (inputTokens !== undefined) {
+      this.usage.lastInputTokens = inputTokens;
+    }
+    if (outputTokens !== undefined) {
+      this.usage.lastOutputTokens = outputTokens;
+    }
+    if (totalTokens !== undefined) {
+      this.usage.lastTotalTokens = totalTokens;
+      this.usage.totalTokens = (this.usage.totalTokens ?? 0) + totalTokens;
     }
   }
 
@@ -664,11 +960,6 @@ export class AgyAcpSession {
       return;
     }
 
-    const activeTurn = this.activeTurn;
-    if (!activeTurn) {
-      return;
-    }
-
     const updateParams = params as AcpSessionUpdateParams;
     const eventSessionId = normalizeOptionalString(updateParams.sessionId);
     if (this.sessionId && eventSessionId && eventSessionId !== this.sessionId) {
@@ -680,15 +971,51 @@ export class AgyAcpSession {
       return;
     }
 
-    this.applySessionUpdate(activeTurn, update);
-  }
-
-  private applySessionUpdate(activeTurn: ActiveTurn, update: AcpSessionUpdatePayload): void {
     const kind = normalizeOptionalString(update.sessionUpdate);
     if (!kind) {
       return;
     }
 
+    // Session-level state updates can arrive outside an active turn (e.g. after session/new or set_mode).
+    if (kind === 'available_commands_update') {
+      this.availableCommands = normalizeAcpCommands(update.availableCommands);
+      setCachedAgyCatalogSnapshot({ commands: this.availableCommands }, this.commandOverride);
+      return;
+    }
+
+    if (kind === 'config_option_update') {
+      this.applyConfigOptions(update.configOptions);
+      this.syncDerivedModelId();
+      return;
+    }
+
+    if (kind === 'current_mode_update') {
+      const nextMode = normalizeOptionalString(update.currentModeId);
+      if (nextMode) {
+        this.currentModeId = nextMode;
+      }
+      return;
+    }
+
+    if (kind === 'usage_update') {
+      if (typeof update.used === 'number' && Number.isFinite(update.used)) {
+        this.usage.contextUsed = update.used;
+      }
+      if (typeof update.size === 'number' && Number.isFinite(update.size)) {
+        this.usage.contextSize = update.size;
+      }
+      return;
+    }
+
+    const activeTurn = this.activeTurn;
+    if (!activeTurn) {
+      return;
+    }
+
+    this.applyTurnSessionUpdate(activeTurn, update, kind);
+  }
+
+  private applyTurnSessionUpdate(activeTurn: ActiveTurn, update: AcpSessionUpdatePayload, kind: string): void {
     this.emitActivity(activeTurn.onActivity, {
       phase: 'turn_running',
       reason: describeSessionUpdate(update, kind),

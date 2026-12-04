@@ -3,17 +3,30 @@ import messageService from '../services/message.service';
 import { createAgent, type CreateAgentOptions } from '../agent/factory';
 import { getProviderCapabilities } from '../agent/provider-capabilities';
 import type { AgentProvider } from '../config';
-import type { AgentModelOption, ChatAgent, SendMessageOptions } from '../agent/types';
+import type {
+  AgentConfigSelectOption,
+  AgentModeOption,
+  AgentModelOption,
+  AgentSlashCommand,
+  AgentUsageSnapshot,
+  ChatAgent,
+  SendMessageOptions,
+} from '../agent/types';
 import type { DirectorySummary, SessionSummary, SessionTarget } from '../agent/session-history';
 import { AgyInvalidModelError } from '../agy/errors';
 import {
+  type AgyCatalogSnapshot,
+  DEFAULT_AGY_MODES,
+  DEFAULT_AGY_SLASH_COMMANDS,
+  DEFAULT_AGY_THOUGHT_LEVELS,
   fetchAgyAvailableModels,
+  fetchAgyCatalogSnapshot,
   fetchAgySessions,
   getAgyAllSessions,
   getAgyRecentDirectories,
   getAgySessionList,
   getAgyValidSessions,
-  getCachedAgyAvailableModels,
+  getCachedAgyCatalogSnapshot,
 } from '../agy/session-history';
 import {
   getRecentDirectories as getClaudeRecentDirectories,
@@ -38,6 +51,8 @@ interface ChatData {
   provider: AgentProvider;
   sessionId: string | undefined;
   modelOverride?: string;
+  modeOverride?: string;
+  thoughtLevelOverride?: string;
   implicitResumeAllowed?: boolean;
   sessionNotified?: boolean;
   lastActiveAt?: number;
@@ -54,6 +69,7 @@ type TimeoutHandle = ReturnType<typeof setTimeout>;
 type SessionDecisionNotifier = (chatId: string, text: string) => Promise<void>;
 type AgySessionListProvider = (cwd?: string, activeAgent?: ChatAgent) => Promise<SessionSummary[]>;
 type AgyModelListProvider = (cwd: string, activeAgent?: ChatAgent) => Promise<AgentModelOption[]>;
+type AgyCatalogProvider = (cwd: string, activeAgent?: ChatAgent) => Promise<AgyCatalogSnapshot>;
 
 interface ChatManagerOptions {
   bindingStore?: ChatBindingStore;
@@ -68,6 +84,7 @@ interface ChatManagerOptions {
   sessionDecisionNotifier?: SessionDecisionNotifier;
   agySessionListProvider?: AgySessionListProvider;
   agyModelListProvider?: AgyModelListProvider;
+  agyCatalogProvider?: AgyCatalogProvider;
 }
 
 function formatDuration(seconds: number): string {
@@ -90,6 +107,47 @@ function formatDuration(seconds: number): string {
   return `${days}天${hours}小时`;
 }
 
+function formatTokenCount(value: number): string {
+  return Math.max(0, Math.round(value)).toLocaleString('en-US');
+}
+
+function formatUsageLines(usage: AgentUsageSnapshot | null | undefined): string[] {
+  if (!usage) {
+    return [];
+  }
+
+  const lines: string[] = [];
+  if (
+    typeof usage.contextUsed === 'number'
+    && typeof usage.contextSize === 'number'
+    && usage.contextSize > 0
+  ) {
+    const pct = ((usage.contextUsed / usage.contextSize) * 100).toFixed(1);
+    lines.push(
+      `- 上下文占用: ${formatTokenCount(usage.contextUsed)} / ${formatTokenCount(usage.contextSize)} (${pct}%)`,
+    );
+  }
+
+  const tokenParts: string[] = [];
+  if (typeof usage.lastTotalTokens === 'number') {
+    if (typeof usage.lastInputTokens === 'number' && typeof usage.lastOutputTokens === 'number') {
+      tokenParts.push(
+        `本轮 ${formatTokenCount(usage.lastTotalTokens)} (输入 ${formatTokenCount(usage.lastInputTokens)} / 输出 ${formatTokenCount(usage.lastOutputTokens)})`,
+      );
+    } else {
+      tokenParts.push(`本轮 ${formatTokenCount(usage.lastTotalTokens)}`);
+    }
+  }
+  if (typeof usage.totalTokens === 'number') {
+    tokenParts.push(`累计 ${formatTokenCount(usage.totalTokens)}`);
+  }
+  if (tokenParts.length > 0) {
+    lines.push(`- Token 用量: ${tokenParts.join('，')}`);
+  }
+
+  return lines;
+}
+
 export class ChatManager {
   private chats = new Map<string, ChatData>();
   private agents = new Map<string, ChatAgent>();
@@ -105,7 +163,8 @@ export class ChatManager {
   private readonly sessionDayCutoffHour: number;
   private readonly sessionDecisionNotifier: SessionDecisionNotifier;
   private readonly agySessionListProvider: AgySessionListProvider;
-  private readonly agyModelListProvider: AgyModelListProvider;
+  private readonly agyModelListProvider?: AgyModelListProvider;
+  private readonly agyCatalogProvider: AgyCatalogProvider;
   private readonly idleTimers = new Map<string, TimeoutHandle>();
 
   constructor(options: ChatManagerOptions = {}) {
@@ -121,7 +180,8 @@ export class ChatManager {
     this.sessionDecisionNotifier = options.sessionDecisionNotifier
       ?? ((chatId, text) => messageService.sendTextMessage(chatId, text));
     this.agySessionListProvider = options.agySessionListProvider ?? fetchAgySessions;
-    this.agyModelListProvider = options.agyModelListProvider ?? fetchAgyAvailableModels;
+    this.agyModelListProvider = options.agyModelListProvider;
+    this.agyCatalogProvider = options.agyCatalogProvider ?? fetchAgyCatalogSnapshot;
     this.startTime = this.now();
   }
 
@@ -154,6 +214,21 @@ export class ChatManager {
     return getProviderCapabilities(provider).supportsModelSelection;
   }
 
+  supportsModeSelection(chatId: string): boolean {
+    const provider = this.getChatProvider(chatId);
+    return getProviderCapabilities(provider).supportsModeSelection;
+  }
+
+  supportsThoughtLevel(chatId: string): boolean {
+    const provider = this.getChatProvider(chatId);
+    return getProviderCapabilities(provider).supportsThoughtLevel;
+  }
+
+  supportsNativeSlashCommands(chatId: string): boolean {
+    const provider = this.getChatProvider(chatId);
+    return getProviderCapabilities(provider).supportsNativeSlashCommands;
+  }
+
   getCurrentModel(chatId: string): string | undefined {
     const agent = this.agents.get(chatId);
     const activeModel = agent?.isAlive() ? agent.getCurrentModel?.() : undefined;
@@ -167,6 +242,53 @@ export class ChatManager {
     }
 
     return getDefaultModelForProvider(this.getChatProvider(chatId));
+  }
+
+  getCurrentModelFamily(chatId: string): string | undefined {
+    const agent = this.agents.get(chatId);
+    const activeFamily = agent?.isAlive() ? agent.getCurrentModelFamily?.() : undefined;
+    if (activeFamily) {
+      return activeFamily;
+    }
+
+    const current = this.getCurrentModel(chatId);
+    if (!current) {
+      return undefined;
+    }
+
+    const cachedFamilies = getCachedAgyCatalogSnapshot()?.modelFamilies ?? [];
+    const direct = cachedFamilies.find((item) => item.value === current);
+    if (direct) {
+      return direct.value;
+    }
+
+    const prefixMatch = cachedFamilies.find((item) => current.startsWith(`${item.value}-`));
+    return prefixMatch?.value;
+  }
+
+  async getModelFamilyOptions(chatId: string): Promise<AgentConfigSelectOption[]> {
+    if (!this.supportsModelSelection(chatId)) {
+      return [];
+    }
+
+    const provider = this.getChatProvider(chatId);
+    const existingAgent = this.agents.get(chatId);
+    if (
+      existingAgent?.isAlive()
+      && existingAgent.isInitialized()
+      && typeof existingAgent.getModelFamilyOptions === 'function'
+    ) {
+      const families = await existingAgent.getModelFamilyOptions();
+      this.scheduleIdleReclaim(chatId, existingAgent);
+      return families;
+    }
+
+    if (provider === 'agy') {
+      const snapshot = await this.agyCatalogProvider(this.getChatCwd(chatId), undefined);
+      return snapshot.modelFamilies;
+    }
+
+    return [];
   }
 
   async getAvailableModels(chatId: string): Promise<AgentModelOption[]> {
@@ -187,10 +309,262 @@ export class ChatManager {
     }
 
     if (provider === 'agy') {
-      return this.agyModelListProvider(this.getChatCwd(chatId), undefined);
+      if (this.agyModelListProvider) {
+        return this.agyModelListProvider(this.getChatCwd(chatId), undefined);
+      }
+      const snapshot = await this.agyCatalogProvider(this.getChatCwd(chatId), undefined);
+      return snapshot.models.length > 0
+        ? snapshot.models
+        : fetchAgyAvailableModels(this.getChatCwd(chatId), undefined);
     }
 
     return [];
+  }
+
+  async getAvailableModes(chatId: string): Promise<AgentModeOption[]> {
+    if (!this.supportsModeSelection(chatId)) {
+      return [];
+    }
+
+    const existingAgent = this.agents.get(chatId);
+    if (
+      existingAgent?.isAlive()
+      && existingAgent.isInitialized()
+      && typeof existingAgent.getAvailableModes === 'function'
+    ) {
+      const modes = await existingAgent.getAvailableModes();
+      if (modes.length > 0) {
+        this.scheduleIdleReclaim(chatId, existingAgent);
+        return modes;
+      }
+    }
+
+    const cached = getCachedAgyCatalogSnapshot()?.modes;
+    if (cached && cached.length > 0) {
+      return [...cached];
+    }
+
+    return [...DEFAULT_AGY_MODES];
+  }
+
+  getCurrentMode(chatId: string): string | undefined {
+    if (!this.supportsModeSelection(chatId)) {
+      return undefined;
+    }
+
+    const agent = this.agents.get(chatId);
+    const activeMode = agent?.isAlive() ? agent.getCurrentMode?.() : undefined;
+    if (activeMode) {
+      return activeMode;
+    }
+
+    const data = this.getHydratedChatData(chatId);
+    return data?.modeOverride ?? 'default';
+  }
+
+  async switchMode(
+    chatId: string,
+    modeId: string,
+  ): Promise<{ changed: boolean; modeId: string; appliedImmediately: boolean }> {
+    const normalizedMode = modeId.trim();
+    if (!normalizedMode) {
+      throw new Error('模式名称不能为空。');
+    }
+
+    const provider = this.getChatProvider(chatId);
+    if (!getProviderCapabilities(provider).supportsModeSelection) {
+      throw new Error(`当前 provider (${provider}) 暂不支持 /mode 切换。`);
+    }
+
+    const agent = this.agents.get(chatId);
+    if (agent?.isRunning?.()) {
+      throw new Error('当前有任务正在执行，请等待任务完成或先 /stop 后再切换执行模式。');
+    }
+
+    const validModes = await this.getAvailableModes(chatId);
+    if (validModes.length > 0 && !validModes.some((item) => item.modeId === normalizedMode)) {
+      const choices = validModes.map((item) => item.modeId).join(' / ');
+      throw new Error(`不支持的模式 "${normalizedMode}"，可选模式: ${choices}`);
+    }
+
+    const previousMode = this.getCurrentMode(chatId);
+    const data = this.getHydratedChatData(chatId);
+    const cwd = data?.cwd ?? this.getStoredCwd(chatId) ?? this.defaultCwd;
+    let appliedImmediately = false;
+
+    if (agent?.isAlive() && typeof agent.setMode === 'function') {
+      await agent.setMode(normalizedMode);
+      appliedImmediately = true;
+    }
+
+    this.saveChatData(chatId, {
+      ...data,
+      cwd,
+      provider,
+      sessionId: data?.sessionId ?? agent?.getSessionId(),
+      modeOverride: normalizedMode,
+      implicitResumeAllowed: data?.implicitResumeAllowed ?? true,
+      sessionNotified: data?.sessionNotified ?? false,
+      lastActiveAt: data?.lastActiveAt,
+    });
+
+    if (agent?.isAlive()) {
+      this.scheduleIdleReclaim(chatId, agent);
+    }
+
+    logger.info('[ChatManager] Switched mode', {
+      chatId,
+      provider,
+      previousMode,
+      newMode: normalizedMode,
+      appliedImmediately,
+    });
+
+    return {
+      changed: previousMode !== normalizedMode,
+      modeId: normalizedMode,
+      appliedImmediately,
+    };
+  }
+
+  async getAvailableThoughtLevels(chatId: string): Promise<AgentConfigSelectOption[]> {
+    if (!this.supportsThoughtLevel(chatId)) {
+      return [];
+    }
+
+    const existingAgent = this.agents.get(chatId);
+    if (
+      existingAgent?.isAlive()
+      && existingAgent.isInitialized()
+      && typeof existingAgent.getAvailableThoughtLevels === 'function'
+    ) {
+      const levels = await existingAgent.getAvailableThoughtLevels();
+      if (levels.length > 0) {
+        this.scheduleIdleReclaim(chatId, existingAgent);
+        return levels;
+      }
+    }
+
+    const cached = getCachedAgyCatalogSnapshot()?.thoughtLevels;
+    if (cached && cached.length > 0) {
+      return [...cached];
+    }
+
+    return [...DEFAULT_AGY_THOUGHT_LEVELS];
+  }
+
+  getCurrentThoughtLevel(chatId: string): string | undefined {
+    if (!this.supportsThoughtLevel(chatId)) {
+      return undefined;
+    }
+
+    const agent = this.agents.get(chatId);
+    const activeLevel = agent?.isAlive() ? agent.getCurrentThoughtLevel?.() : undefined;
+    if (activeLevel) {
+      return activeLevel;
+    }
+
+    return this.getHydratedChatData(chatId)?.thoughtLevelOverride;
+  }
+
+  async switchThoughtLevel(
+    chatId: string,
+    level: string,
+  ): Promise<{ changed: boolean; level: string; appliedImmediately: boolean }> {
+    const normalizedLevel = level.trim().toLowerCase();
+    if (!normalizedLevel) {
+      throw new Error('思考强度不能为空。');
+    }
+
+    const provider = this.getChatProvider(chatId);
+    if (!getProviderCapabilities(provider).supportsThoughtLevel) {
+      throw new Error(`当前 provider (${provider}) 暂不支持 /think（/effort）切换思考强度。`);
+    }
+
+    const agent = this.agents.get(chatId);
+    if (agent?.isRunning?.()) {
+      throw new Error('当前有任务正在执行，请等待任务完成或先 /stop 后再切换思考强度。');
+    }
+
+    const validLevels = await this.getAvailableThoughtLevels(chatId);
+    if (validLevels.length > 0 && !validLevels.some((item) => item.value === normalizedLevel)) {
+      const choices = validLevels.map((item) => item.value).join(' / ');
+      throw new Error(`当前模型不支持思考强度 "${normalizedLevel}"，可选值: ${choices}`);
+    }
+
+    const previousLevel = this.getCurrentThoughtLevel(chatId);
+    const data = this.getHydratedChatData(chatId);
+    const cwd = data?.cwd ?? this.getStoredCwd(chatId) ?? this.defaultCwd;
+    let appliedImmediately = false;
+    let nextModelOverride = data?.modelOverride;
+
+    if (agent?.isAlive() && typeof agent.setThoughtLevel === 'function') {
+      await agent.setThoughtLevel(normalizedLevel);
+      appliedImmediately = true;
+      nextModelOverride = agent.getCurrentModel?.() ?? nextModelOverride;
+    }
+
+    this.saveChatData(chatId, {
+      ...data,
+      cwd,
+      provider,
+      sessionId: data?.sessionId ?? agent?.getSessionId(),
+      modelOverride: nextModelOverride,
+      thoughtLevelOverride: normalizedLevel,
+      implicitResumeAllowed: data?.implicitResumeAllowed ?? true,
+      sessionNotified: data?.sessionNotified ?? false,
+      lastActiveAt: data?.lastActiveAt,
+    });
+
+    if (agent?.isAlive()) {
+      this.scheduleIdleReclaim(chatId, agent);
+    }
+
+    logger.info('[ChatManager] Switched thought level', {
+      chatId,
+      provider,
+      previousLevel,
+      newLevel: normalizedLevel,
+      appliedImmediately,
+    });
+
+    return {
+      changed: previousLevel !== normalizedLevel,
+      level: normalizedLevel,
+      appliedImmediately,
+    };
+  }
+
+  getNativeSlashCommands(chatId: string): AgentSlashCommand[] {
+    if (!this.supportsNativeSlashCommands(chatId)) {
+      return [];
+    }
+
+    const agent = this.agents.get(chatId);
+    const liveCommands = agent?.isAlive() ? (agent.getAvailableCommands?.() ?? []) : [];
+    if (liveCommands.length > 0) {
+      return liveCommands;
+    }
+
+    const cachedCommands = getCachedAgyCatalogSnapshot()?.commands ?? [];
+    if (cachedCommands.length > 0) {
+      return cachedCommands;
+    }
+
+    return DEFAULT_AGY_SLASH_COMMANDS.map((name) => ({ name }));
+  }
+
+  canPassthroughSlashCommand(chatId: string, commandName: string): boolean {
+    if (!this.supportsNativeSlashCommands(chatId)) {
+      return false;
+    }
+
+    const normalized = commandName.trim().replace(/^\/+/, '').toLowerCase();
+    if (!normalized) {
+      return false;
+    }
+
+    return this.getNativeSlashCommands(chatId).some((cmd) => cmd.name.toLowerCase() === normalized);
   }
 
   async switchModel(
@@ -216,14 +590,25 @@ export class ChatManager {
     const data = this.getHydratedChatData(chatId);
     const cwd = data?.cwd ?? this.getStoredCwd(chatId) ?? this.defaultCwd;
     let appliedImmediately = false;
+    let effectiveModelId = normalizedModel;
+    let effectiveThoughtLevel = data?.thoughtLevelOverride;
 
     if (agent?.isAlive() && typeof agent.setModel === 'function') {
       await agent.setModel(normalizedModel);
       appliedImmediately = true;
+      effectiveModelId = agent.getCurrentModel?.() ?? normalizedModel;
+      effectiveThoughtLevel = agent.getCurrentThoughtLevel?.() ?? effectiveThoughtLevel;
     } else if (provider === 'agy') {
-      const cachedModels = getCachedAgyAvailableModels();
-      if (cachedModels && cachedModels.length > 0 && !cachedModels.some(item => item.modelId === normalizedModel)) {
-        throw new AgyInvalidModelError(normalizedModel);
+      const cached = getCachedAgyCatalogSnapshot();
+      const hasKnownCatalog = Boolean(
+        cached && (cached.models.length > 0 || cached.modelFamilies.length > 0),
+      );
+      if (hasKnownCatalog) {
+        const matchesFlat = cached!.models.some((item) => item.modelId === normalizedModel);
+        const matchesFamily = cached!.modelFamilies.some((item) => item.value === normalizedModel);
+        if (!matchesFlat && !matchesFamily) {
+          throw new AgyInvalidModelError(normalizedModel);
+        }
       }
     }
 
@@ -232,7 +617,8 @@ export class ChatManager {
       cwd,
       provider,
       sessionId: data?.sessionId ?? agent?.getSessionId(),
-      modelOverride: normalizedModel,
+      modelOverride: effectiveModelId,
+      thoughtLevelOverride: effectiveThoughtLevel,
       implicitResumeAllowed: data?.implicitResumeAllowed ?? true,
       sessionNotified: data?.sessionNotified ?? false,
       lastActiveAt: data?.lastActiveAt,
@@ -246,13 +632,13 @@ export class ChatManager {
       chatId,
       provider,
       previousModel,
-      newModel: normalizedModel,
+      newModel: effectiveModelId,
       appliedImmediately,
     });
 
     return {
-      changed: previousModel !== normalizedModel,
-      modelId: normalizedModel,
+      changed: previousModel !== effectiveModelId,
+      modelId: effectiveModelId,
       appliedImmediately,
     };
   }
@@ -325,6 +711,8 @@ export class ChatManager {
       provider,
       sessionId: undefined,
       modelOverride: data?.modelOverride,
+      modeOverride: data?.modeOverride,
+      thoughtLevelOverride: data?.thoughtLevelOverride,
       implicitResumeAllowed: true,
       sessionNotified: false,
       lastActiveAt: this.now(),
@@ -348,6 +736,8 @@ export class ChatManager {
       provider,
       sessionId: undefined,
       modelOverride: undefined,
+      modeOverride: undefined,
+      thoughtLevelOverride: undefined,
       implicitResumeAllowed: true,
       sessionNotified: false,
       lastActiveAt: this.now(),
@@ -372,6 +762,8 @@ export class ChatManager {
       provider,
       sessionId: undefined,
       modelOverride: previousData?.modelOverride,
+      modeOverride: previousData?.modeOverride,
+      thoughtLevelOverride: previousData?.thoughtLevelOverride,
       implicitResumeAllowed: true,
       sessionNotified: false,
       lastActiveAt: this.now(),
@@ -385,6 +777,8 @@ export class ChatManager {
     const data = this.getHydratedChatData(chatId);
     const provider = data?.provider ?? this.defaultProvider;
     const model = this.getCurrentModel(chatId);
+    const mode = this.getCurrentMode(chatId);
+    const thoughtLevel = this.getCurrentThoughtLevel(chatId);
 
     if (!agent) {
       const cwd = data?.cwd ?? this.getStoredCwd(chatId) ?? this.defaultCwd;
@@ -394,6 +788,12 @@ export class ChatManager {
       ];
       if (model) {
         lines.push(`模型: ${model}`);
+      }
+      if (thoughtLevel) {
+        lines.push(`思考强度: ${thoughtLevel}`);
+      }
+      if (mode) {
+        lines.push(`执行模式: ${mode}`);
       }
       lines.push(`工作目录: ${cwd}`);
       return lines.join('\n');
@@ -412,11 +812,22 @@ export class ChatManager {
     if (model) {
       lines.push(`- 模型: ${model}`);
     }
+    if (thoughtLevel) {
+      lines.push(`- 思考强度: ${thoughtLevel}`);
+    }
+    if (mode) {
+      lines.push(`- 执行模式: ${mode}`);
+    }
     lines.push(
       `- Session ID: ${sessionId === '无' ? sessionId : `${sessionId.slice(0, 16)}...`}`,
       `- 工作目录: ${cwd}`,
       `- 运行时长: ${formatDuration(uptime)}`,
     );
+
+    const usageLines = formatUsageLines(agent.getUsage?.());
+    if (usageLines.length > 0) {
+      lines.push(...usageLines);
+    }
 
     if (getProviderCapabilities(provider).supportsIdleReclaim) {
       lines.push(
@@ -556,6 +967,8 @@ export class ChatManager {
       provider,
       sessionId: target.sessionId,
       modelOverride: previousData?.modelOverride,
+      modeOverride: previousData?.modeOverride,
+      thoughtLevelOverride: previousData?.thoughtLevelOverride,
       implicitResumeAllowed: true,
       sessionNotified: false,
       lastActiveAt: this.now(),
@@ -686,6 +1099,8 @@ export class ChatManager {
       cwd,
       resumeSessionId,
       modelOverride: data?.modelOverride,
+      modeOverride: data?.modeOverride,
+      thoughtLevelOverride: data?.thoughtLevelOverride,
     });
     this.agents.set(chatId, agent);
 
@@ -748,6 +1163,8 @@ export class ChatManager {
       provider,
       sessionId: agent.getSessionId() ?? resumeSessionId,
       modelOverride: data?.modelOverride,
+      modeOverride: data?.modeOverride,
+      thoughtLevelOverride: data?.thoughtLevelOverride,
       implicitResumeAllowed: true,
       sessionNotified: false,
       lastActiveAt: this.now(),
@@ -785,6 +1202,8 @@ export class ChatManager {
       provider: persisted.provider ?? this.defaultProvider,
       sessionId: persisted.sessionId,
       modelOverride: persisted.modelOverride,
+      modeOverride: persisted.modeOverride,
+      thoughtLevelOverride: persisted.thoughtLevelOverride,
       implicitResumeAllowed: true,
       sessionNotified: false,
       lastActiveAt: persisted.lastActiveAt,
@@ -804,6 +1223,8 @@ export class ChatManager {
       this.bindingStore.setChatState(chatId, {
         provider: data.provider,
         modelOverride: data.modelOverride,
+        modeOverride: data.modeOverride,
+        thoughtLevelOverride: data.thoughtLevelOverride,
         sessionId: data.sessionId,
         lastActiveAt: data.lastActiveAt,
       });

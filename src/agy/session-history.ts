@@ -1,13 +1,23 @@
 import type { DirectorySummary, SessionSummary, SessionTarget } from '../agent/session-history';
-import type { AgentModelOption, ChatAgent } from '../agent/types';
+import type {
+  AgentConfigSelectOption,
+  AgentModeOption,
+  AgentModelOption,
+  AgentSlashCommand,
+  ChatAgent,
+} from '../agent/types';
 import logger from '../utils/logger';
 import { AgyAcpProcess } from './acp-process';
 import { AgyAcpRpcClient } from './acp-rpc';
 import type {
+  AcpAvailableCommand,
+  AcpConfigOption,
+  AcpModeInfo,
   AcpModelInfo,
   AcpNewSessionResult,
   AcpSessionListItem,
   AcpSessionListResult,
+  AcpSessionUpdateParams,
 } from './acp-types';
 import { AgyAuthError, isAcpAuthError } from './errors';
 import { resolveAgyAcpSpawnTarget, resolveAgyLaunchConfig } from './launch';
@@ -17,6 +27,41 @@ const EPHEMERAL_CLOSE_TIMEOUT_MS = 1_500;
 const ACP_PROTOCOL_VERSION = 1;
 const MAX_SESSION_LIST_PAGES = 20;
 const MODEL_CATALOG_CACHE_TTL_MS = 5 * 60 * 1000;
+
+export const DEFAULT_AGY_MODES: readonly AgentModeOption[] = [
+  { modeId: 'default', name: 'Default', description: 'Ask before edits and commands, per your permission settings.' },
+  { modeId: 'accept-edits', name: 'Accept edits', description: 'Approve file edits in the workspace without asking.' },
+  { modeId: 'plan', name: 'Plan', description: 'Plan carefully before executing a task.' },
+];
+
+export const DEFAULT_AGY_THOUGHT_LEVELS: readonly AgentConfigSelectOption[] = [
+  { value: 'low', name: 'Low' },
+  { value: 'medium', name: 'Medium' },
+  { value: 'high', name: 'High' },
+  { value: 'xhigh', name: 'Extra' },
+];
+
+export const DEFAULT_AGY_SLASH_COMMANDS: readonly string[] = [
+  'compact',
+  'plan',
+  'goal',
+  'grill-me',
+  'learn',
+  'browser',
+  'schedule',
+  'swarm',
+  'run-workflow',
+  'agy-customizations',
+  'antigravity-guide',
+];
+
+export interface AgyCatalogSnapshot {
+  models: AgentModelOption[];
+  modelFamilies: AgentConfigSelectOption[];
+  modes: AgentModeOption[];
+  thoughtLevels: AgentConfigSelectOption[];
+  commands: AgentSlashCommand[];
+}
 
 export interface EphemeralAgySessionQueryOptions {
   cwd?: string;
@@ -34,12 +79,12 @@ export interface EphemeralAgyModelQueryOptions {
   timeoutMs?: number;
 }
 
-interface ModelCatalogCacheEntry {
-  models: AgentModelOption[];
+interface CatalogCacheEntry {
+  snapshot: AgyCatalogSnapshot;
   expiresAt: number;
 }
 
-const modelCatalogCache = new Map<string, ModelCatalogCacheEntry>();
+const catalogCache = new Map<string, CatalogCacheEntry>();
 
 export function normalizeAcpModels(models: AcpModelInfo[] | undefined): AgentModelOption[] {
   if (!Array.isArray(models)) {
@@ -61,6 +106,96 @@ export function normalizeAcpModels(models: AcpModelInfo[] | undefined): AgentMod
       name,
       description,
     });
+  }
+
+  return normalized;
+}
+
+export function normalizeAcpModes(modes: AcpModeInfo[] | undefined): AgentModeOption[] {
+  if (!Array.isArray(modes)) {
+    return [];
+  }
+
+  const normalized: AgentModeOption[] = [];
+  for (const item of modes) {
+    const modeId = typeof item?.id === 'string' ? item.id.trim() : '';
+    if (!modeId) {
+      continue;
+    }
+    const name = typeof item?.name === 'string' && item.name.trim() ? item.name.trim() : modeId;
+    const description = typeof item?.description === 'string' && item.description.trim()
+      ? item.description.trim()
+      : undefined;
+    normalized.push({ modeId, name, description });
+  }
+
+  return normalized;
+}
+
+export function normalizeAcpConfigSelectOptions(
+  configOptions: AcpConfigOption[] | undefined,
+  configId: string,
+): AgentConfigSelectOption[] {
+  if (!Array.isArray(configOptions)) {
+    return [];
+  }
+
+  const match = configOptions.find((option) => option?.id === configId);
+  if (!match || !Array.isArray(match.options)) {
+    return [];
+  }
+
+  const normalized: AgentConfigSelectOption[] = [];
+  for (const item of match.options) {
+    const value = typeof item?.value === 'string' ? item.value.trim() : '';
+    if (!value) {
+      continue;
+    }
+    const name = typeof item?.name === 'string' && item.name.trim() ? item.name.trim() : value;
+    const description = typeof item?.description === 'string' && item.description.trim()
+      ? item.description.trim()
+      : undefined;
+    normalized.push({ value, name, description });
+  }
+
+  return normalized;
+}
+
+export function readAcpConfigCurrentValue(
+  configOptions: AcpConfigOption[] | undefined,
+  configId: string,
+): string | undefined {
+  if (!Array.isArray(configOptions)) {
+    return undefined;
+  }
+
+  const match = configOptions.find((option) => option?.id === configId);
+  const value = typeof match?.currentValue === 'string' ? match.currentValue.trim() : '';
+  return value || undefined;
+}
+
+export function normalizeAcpCommands(commands: AcpAvailableCommand[] | undefined): AgentSlashCommand[] {
+  if (!Array.isArray(commands)) {
+    return [];
+  }
+
+  const seen = new Set<string>();
+  const normalized: AgentSlashCommand[] = [];
+  for (const item of commands) {
+    const rawName = typeof item?.name === 'string' ? item.name.trim().replace(/^\/+/, '') : '';
+    if (!rawName) {
+      continue;
+    }
+    const key = rawName.toLowerCase();
+    if (seen.has(key)) {
+      continue;
+    }
+    seen.add(key);
+
+    const description = typeof item?.description === 'string' && item.description.trim()
+      ? item.description.trim()
+      : undefined;
+    normalized.push({ name: rawName, description });
   }
 
   return normalized;
@@ -241,40 +376,73 @@ export async function queryAgySessionsViaEphemeralProcess(
   }
 }
 
-export function getCachedAgyAvailableModels(commandOverride?: string): AgentModelOption[] | null {
+export function getCachedAgyCatalogSnapshot(commandOverride?: string): AgyCatalogSnapshot | null {
   const cacheKey = getModelCatalogCacheKey(commandOverride);
-  const entry = modelCatalogCache.get(cacheKey);
+  const entry = catalogCache.get(cacheKey);
   if (!entry) {
     return null;
   }
 
   if (entry.expiresAt <= Date.now()) {
-    modelCatalogCache.delete(cacheKey);
+    catalogCache.delete(cacheKey);
     return null;
   }
 
-  return [...entry.models];
+  return cloneCatalogSnapshot(entry.snapshot);
+}
+
+export function setCachedAgyCatalogSnapshot(
+  partial: Partial<AgyCatalogSnapshot>,
+  commandOverride?: string,
+): void {
+  const cacheKey = getModelCatalogCacheKey(commandOverride);
+  const existing = getCachedAgyCatalogSnapshot(commandOverride);
+  const merged: AgyCatalogSnapshot = {
+    models: partial.models !== undefined ? [...partial.models] : (existing?.models ?? []),
+    modelFamilies: partial.modelFamilies !== undefined ? [...partial.modelFamilies] : (existing?.modelFamilies ?? []),
+    modes: partial.modes !== undefined ? [...partial.modes] : (existing?.modes ?? []),
+    thoughtLevels: partial.thoughtLevels !== undefined ? [...partial.thoughtLevels] : (existing?.thoughtLevels ?? []),
+    commands: partial.commands !== undefined ? [...partial.commands] : (existing?.commands ?? []),
+  };
+
+  if (
+    merged.models.length === 0
+    && merged.modelFamilies.length === 0
+    && merged.modes.length === 0
+    && merged.thoughtLevels.length === 0
+    && merged.commands.length === 0
+  ) {
+    return;
+  }
+
+  catalogCache.set(cacheKey, {
+    snapshot: merged,
+    expiresAt: Date.now() + MODEL_CATALOG_CACHE_TTL_MS,
+  });
+}
+
+export function getCachedAgyAvailableModels(commandOverride?: string): AgentModelOption[] | null {
+  const snapshot = getCachedAgyCatalogSnapshot(commandOverride);
+  if (!snapshot || snapshot.models.length === 0) {
+    return null;
+  }
+  return [...snapshot.models];
 }
 
 export function setCachedAgyAvailableModels(models: AgentModelOption[], commandOverride?: string): void {
   if (models.length === 0) {
     return;
   }
-
-  const cacheKey = getModelCatalogCacheKey(commandOverride);
-  modelCatalogCache.set(cacheKey, {
-    models: [...models],
-    expiresAt: Date.now() + MODEL_CATALOG_CACHE_TTL_MS,
-  });
+  setCachedAgyCatalogSnapshot({ models }, commandOverride);
 }
 
 export function clearAgyModelCatalogCache(): void {
-  modelCatalogCache.clear();
+  catalogCache.clear();
 }
 
-export async function queryAgyModelsViaEphemeralProcess(
+export async function queryAgyCatalogViaEphemeralProcess(
   options: EphemeralAgyModelQueryOptions,
-): Promise<AgentModelOption[]> {
+): Promise<AgyCatalogSnapshot> {
   const timeoutMs = options.timeoutMs ?? EPHEMERAL_QUERY_TIMEOUT_MS;
   const launchConfig = resolveAgyLaunchConfig();
   const executablePath = options.commandOverride ?? launchConfig.executablePath;
@@ -290,7 +458,9 @@ export async function queryAgyModelsViaEphemeralProcess(
 
   let rpcClient: AgyAcpRpcClient | null = null;
   let unsubscribeLines: (() => void) | null = null;
+  let unsubscribeNotifications: (() => void) | null = null;
   let openedSessionId: string | null = null;
+  let capturedCommands: AgentSlashCommand[] = [];
 
   try {
     acpProcess.start();
@@ -301,8 +471,17 @@ export async function queryAgyModelsViaEphemeralProcess(
     unsubscribeLines = acpProcess.onLine((line) => {
       rpcClient?.handleLine(line);
     });
+    unsubscribeNotifications = rpcClient.onNotification((method, params) => {
+      if (method !== 'session/update') {
+        return;
+      }
+      const updateParams = params as AcpSessionUpdateParams;
+      if (updateParams.update?.sessionUpdate === 'available_commands_update') {
+        capturedCommands = normalizeAcpCommands(updateParams.update.availableCommands);
+      }
+    });
     void acpProcess.onExit(() => {
-      rpcClient?.closeAllPending(new Error('Ephemeral AGY model query process exited.'));
+      rpcClient?.closeAllPending(new Error('Ephemeral AGY catalog query process exited.'));
     });
 
     await rpcClient.request(
@@ -335,9 +514,15 @@ export async function queryAgyModelsViaEphemeralProcess(
       ? sessionResult.sessionId.trim()
       : null;
 
-    const models = normalizeAcpModels(sessionResult?.models?.availableModels);
-    setCachedAgyAvailableModels(models, executablePath);
-    return models;
+    const snapshot: AgyCatalogSnapshot = {
+      models: normalizeAcpModels(sessionResult?.models?.availableModels),
+      modelFamilies: normalizeAcpConfigSelectOptions(sessionResult?.configOptions, 'model'),
+      modes: normalizeAcpModes(sessionResult?.modes?.availableModes),
+      thoughtLevels: normalizeAcpConfigSelectOptions(sessionResult?.configOptions, 'thought_level'),
+      commands: capturedCommands,
+    };
+    setCachedAgyCatalogSnapshot(snapshot, executablePath);
+    return snapshot;
   } catch (error) {
     if (isAcpAuthError(error)) {
       throw new AgyAuthError();
@@ -351,8 +536,9 @@ export async function queryAgyModelsViaEphemeralProcess(
         // best-effort session close on ephemeral helper
       }
     }
+    unsubscribeNotifications?.();
     unsubscribeLines?.();
-    rpcClient?.closeAllPending(new Error('Ephemeral AGY model query closed.'));
+    rpcClient?.closeAllPending(new Error('Ephemeral AGY catalog query closed.'));
     try {
       await acpProcess.stop();
     } catch {
@@ -361,22 +547,44 @@ export async function queryAgyModelsViaEphemeralProcess(
   }
 }
 
+export async function queryAgyModelsViaEphemeralProcess(
+  options: EphemeralAgyModelQueryOptions,
+): Promise<AgentModelOption[]> {
+  const snapshot = await queryAgyCatalogViaEphemeralProcess(options);
+  return snapshot.models;
+}
+
+export async function fetchAgyCatalogSnapshot(
+  cwd: string,
+  activeAgent?: ChatAgent,
+): Promise<AgyCatalogSnapshot> {
+  if (activeAgent?.isAlive() && activeAgent.isInitialized()) {
+    const [models, modelFamilies, modes, thoughtLevels] = await Promise.all([
+      activeAgent.getAvailableModels ? activeAgent.getAvailableModels() : Promise.resolve([]),
+      activeAgent.getModelFamilyOptions ? activeAgent.getModelFamilyOptions() : Promise.resolve([]),
+      activeAgent.getAvailableModes ? activeAgent.getAvailableModes() : Promise.resolve([]),
+      activeAgent.getAvailableThoughtLevels ? activeAgent.getAvailableThoughtLevels() : Promise.resolve([]),
+    ]);
+    const commands = activeAgent.getAvailableCommands ? activeAgent.getAvailableCommands() : [];
+    const snapshot: AgyCatalogSnapshot = { models, modelFamilies, modes, thoughtLevels, commands };
+    setCachedAgyCatalogSnapshot(snapshot);
+    return snapshot;
+  }
+
+  const cached = getCachedAgyCatalogSnapshot();
+  if (cached && (cached.models.length > 0 || cached.modelFamilies.length > 0)) {
+    return cached;
+  }
+
+  return queryAgyCatalogViaEphemeralProcess({ cwd });
+}
+
 export async function fetchAgyAvailableModels(
   cwd: string,
   activeAgent?: ChatAgent,
 ): Promise<AgentModelOption[]> {
-  if (activeAgent?.isAlive() && activeAgent.isInitialized() && typeof activeAgent.getAvailableModels === 'function') {
-    const models = await activeAgent.getAvailableModels();
-    setCachedAgyAvailableModels(models);
-    return models;
-  }
-
-  const cached = getCachedAgyAvailableModels();
-  if (cached) {
-    return cached;
-  }
-
-  return queryAgyModelsViaEphemeralProcess({ cwd });
+  const snapshot = await fetchAgyCatalogSnapshot(cwd, activeAgent);
+  return snapshot.models;
 }
 
 export async function fetchAgySessions(
@@ -442,6 +650,16 @@ export async function getAgyRecentDirectories(
 ): Promise<DirectorySummary[]> {
   const sessions = await listProvider(undefined, activeAgent);
   return deriveRecentDirectories(sessions, limit);
+}
+
+function cloneCatalogSnapshot(snapshot: AgyCatalogSnapshot): AgyCatalogSnapshot {
+  return {
+    models: [...snapshot.models],
+    modelFamilies: [...snapshot.modelFamilies],
+    modes: [...snapshot.modes],
+    thoughtLevels: [...snapshot.thoughtLevels],
+    commands: [...snapshot.commands],
+  };
 }
 
 function getModelCatalogCacheKey(commandOverride?: string): string {

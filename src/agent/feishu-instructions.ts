@@ -1,10 +1,16 @@
 import { detectLarkImFileDeliveryAvailable } from '../lark-cli/im-file-delivery-capability';
 
 export function buildLarkImFileDeliveryInstructions(chatId?: string): string {
+  const chatIdTarget = chatId || '<chat_id>';
   return [
     '当前环境可将文件上传并发送到飞书会话。',
     chatId ? `当前飞书会话 chat_id: ${chatId}。` : '',
     '对于 agent 为当前对话请求新建、导出、渲染或整理出来的交付产物，如果文件类型为 .docx、.pdf、.xlsx、.pptx、.png、.jpg、.jpeg 或 .md，上传并发送到当前飞书会话是默认交付动作，无需逐次询问用户。',
+    '',
+    '推荐使用本机 `lark-cli` 以机器人身份直接回传（注意 `--file` / `--image` 仅接受当前工作目录下的相对路径，不支持绝对路径或 `..`）：',
+    `- 发送文档/表格/PPT/Markdown 等文件：\`lark-cli im +messages-send --as bot --chat-id ${chatIdTarget} --file <相对路径>\``,
+    `- 发送图片产物：\`lark-cli im +messages-send --as bot --chat-id ${chatIdTarget} --image <相对路径>\``,
+    '如产物位于其他目录，请先切换到产物所在目录再以相对路径调用，或将其导出到当前工作目录内。',
     '',
     '默认上传不支持目录。目录、源码集合、多文件工程产物不自动上传；如用户需要交付目录内容，应先询问是否打包为单个文件。',
     '',

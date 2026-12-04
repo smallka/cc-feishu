@@ -40,6 +40,35 @@ export type CommandRouteResult =
 
 const MESSAGE_IDLE_TIMEOUT_MS = 300000;
 
+const BOT_CONTROL_COMMANDS: ReadonlySet<string> = new Set([
+  '/help',
+  '/new',
+  '/stop',
+  '/stat',
+  '/agent',
+  '/cd',
+  '/debug',
+  '/resume',
+  '/model',
+  '/mode',
+  '/think',
+  '/effort',
+]);
+
+export function isPassthroughAgentSlashCommand(chatId: string, text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith('/')) {
+    return false;
+  }
+
+  const commandToken = trimmed.split(/\s+/, 1)[0].toLowerCase();
+  if (BOT_CONTROL_COMMANDS.has(commandToken)) {
+    return false;
+  }
+
+  return chatManager.canPassthroughSlashCommand(chatId, commandToken.slice(1));
+}
+
 function getHelpText(chatId: string): string {
   const lines = [
     '可用命令:',
@@ -58,11 +87,30 @@ function getHelpText(chatId: string): string {
     lines.push('/model <modelId> - 切换到指定模型');
   }
 
+  if (chatManager.supportsThoughtLevel(chatId)) {
+    lines.push('/think - 切换思考强度（别名 /effort，支持数字选择）');
+    lines.push('/think <level> - 切换到指定思考强度（如 low/medium/high/xhigh）');
+  }
+
+  if (chatManager.supportsModeSelection(chatId)) {
+    lines.push('/mode - 切换执行模式（支持数字选择）');
+    lines.push('/mode <modeId> - 切换到指定模式（default/accept-edits/plan）');
+  }
+
   if (chatManager.supportsSessionResume(chatId)) {
     lines.push('/resume - 列出可恢复的 sessions（支持数字选择）');
     lines.push('/resume <编号|session_id> - 恢复指定 session');
   } else {
     lines.push('/resume - 当前 agent 暂不支持');
+  }
+
+  if (chatManager.supportsNativeSlashCommands(chatId)) {
+    const commands = chatManager.getNativeSlashCommands(chatId);
+    if (commands.length > 0) {
+      const preview = commands.slice(0, 8).map((item) => `/${item.name}`).join('、');
+      const suffix = commands.length > 8 ? ` 等共 ${commands.length} 个` : '';
+      lines.push(`原生命令透传: ${preview}${suffix}`);
+    }
   }
 
   return lines.join('\n');
@@ -176,14 +224,51 @@ async function buildResumeMenu(chatId: string): Promise<{ menu: MenuContext | nu
 }
 
 async function buildModelMenu(chatId: string): Promise<MenuContext | null> {
+  const currentProvider = chatManager.getProvider(chatId);
+  const displayName = getProviderCapabilities(currentProvider).displayName;
+  const currentModel = chatManager.getCurrentModel(chatId);
+  const currentFamily = chatManager.getCurrentModelFamily(chatId);
+  const currentThoughtLevel = chatManager.getCurrentThoughtLevel(chatId);
+
+  const modelFamilies = await chatManager.getModelFamilyOptions(chatId);
+  if (modelFamilies.length > 0) {
+    const descriptionLines = [`当前 agent: ${displayName}`];
+    if (currentModel) {
+      descriptionLines.push(`当前模型: \`${currentModel}\``);
+    }
+    if (currentThoughtLevel) {
+      descriptionLines.push(`当前思考强度: \`${currentThoughtLevel}\``);
+    }
+    descriptionLines.push('可使用 /think（或 /effort）调整思考强度，或 /model <modelId> 精确指定。');
+
+    return {
+      kind: 'model',
+      title: `选择模型（共 ${modelFamilies.length} 个）`,
+      description: descriptionLines.join('\n'),
+      items: modelFamilies.map((family, index) => {
+        const isCurrent = family.value === currentFamily
+          || family.value === currentModel
+          || Boolean(currentModel && currentModel.startsWith(`${family.value}-`));
+        const currentSuffix = isCurrent ? '（当前）' : '';
+        const label = family.name && family.name !== family.value
+          ? `${family.name}${currentSuffix}（\`${family.value}\`）`
+          : `\`${family.value}\`${currentSuffix}`;
+
+        return {
+          index: index + 1,
+          label,
+          action: { type: 'switch_model', modelId: family.value, modelName: family.name },
+        };
+      }),
+      expiresAt: Date.now(),
+    };
+  }
+
   const models = await chatManager.getAvailableModels(chatId);
   if (models.length === 0) {
     return null;
   }
 
-  const currentProvider = chatManager.getProvider(chatId);
-  const displayName = getProviderCapabilities(currentProvider).displayName;
-  const currentModel = chatManager.getCurrentModel(chatId);
   const descriptionLines = [`当前 agent: ${displayName}`];
   if (currentModel) {
     descriptionLines.push(`当前模型: \`${currentModel}\``);
@@ -204,6 +289,81 @@ async function buildModelMenu(chatId: string): Promise<MenuContext | null> {
         index: index + 1,
         label,
         action: { type: 'switch_model', modelId: model.modelId, modelName: model.name },
+      };
+    }),
+    expiresAt: Date.now(),
+  };
+}
+
+async function buildModeMenu(chatId: string): Promise<MenuContext | null> {
+  const modes = await chatManager.getAvailableModes(chatId);
+  if (modes.length === 0) {
+    return null;
+  }
+
+  const currentProvider = chatManager.getProvider(chatId);
+  const displayName = getProviderCapabilities(currentProvider).displayName;
+  const currentMode = chatManager.getCurrentMode(chatId);
+  const descriptionLines = [`当前 agent: ${displayName}`];
+  if (currentMode) {
+    descriptionLines.push(`当前模式: \`${currentMode}\``);
+  }
+  descriptionLines.push('也可直接使用 /mode <modeId> 切换。');
+
+  return {
+    kind: 'mode',
+    title: '选择执行模式',
+    description: descriptionLines.join('\n'),
+    items: modes.map((mode, index) => {
+      const currentSuffix = mode.modeId === currentMode ? '（当前）' : '';
+      const header = mode.name && mode.name !== mode.modeId
+        ? `${mode.name}${currentSuffix}（\`${mode.modeId}\`）`
+        : `\`${mode.modeId}\`${currentSuffix}`;
+      const label = mode.description ? `${header}\n${mode.description}` : header;
+
+      return {
+        index: index + 1,
+        label,
+        action: { type: 'switch_mode', modeId: mode.modeId, modeName: mode.name },
+      };
+    }),
+    expiresAt: Date.now(),
+  };
+}
+
+async function buildThoughtLevelMenu(chatId: string): Promise<MenuContext | null> {
+  const levels = await chatManager.getAvailableThoughtLevels(chatId);
+  if (levels.length === 0) {
+    return null;
+  }
+
+  const currentProvider = chatManager.getProvider(chatId);
+  const displayName = getProviderCapabilities(currentProvider).displayName;
+  const currentModel = chatManager.getCurrentModel(chatId);
+  const currentLevel = chatManager.getCurrentThoughtLevel(chatId);
+  const descriptionLines = [`当前 agent: ${displayName}`];
+  if (currentModel) {
+    descriptionLines.push(`当前模型: \`${currentModel}\``);
+  }
+  if (currentLevel) {
+    descriptionLines.push(`当前思考强度: \`${currentLevel}\``);
+  }
+  descriptionLines.push('也可直接使用 /think <level> 或 /effort <level> 切换。');
+
+  return {
+    kind: 'thought_level',
+    title: '选择思考强度',
+    description: descriptionLines.join('\n'),
+    items: levels.map((item, index) => {
+      const currentSuffix = item.value === currentLevel ? '（当前）' : '';
+      const label = item.name && item.name.toLowerCase() !== item.value.toLowerCase()
+        ? `${item.name}${currentSuffix}（\`${item.value}\`）`
+        : `\`${item.value}\`${currentSuffix}`;
+
+      return {
+        index: index + 1,
+        label,
+        action: { type: 'switch_thought_level', level: item.value, levelName: item.name },
       };
     }),
     expiresAt: Date.now(),
@@ -298,6 +458,32 @@ async function applyModelSwitch(chatId: string, modelId: string): Promise<void> 
   }
 }
 
+async function applyModeSwitch(chatId: string, modeId: string): Promise<void> {
+  try {
+    const result = await chatManager.switchMode(chatId, modeId);
+    const lines = [
+      result.changed ? `已切换执行模式: ${result.modeId}` : `当前已是执行模式: ${result.modeId}`,
+      result.appliedImmediately ? '已立即在当前会话生效。' : '将在下次发送消息创建会话时生效。',
+    ];
+    await messageService.sendTextMessage(chatId, lines.join('\n'));
+  } catch (error: any) {
+    await messageService.sendTextMessage(chatId, `切换执行模式失败: ${error?.message ?? String(error)}`);
+  }
+}
+
+async function applyThoughtLevelSwitch(chatId: string, level: string): Promise<void> {
+  try {
+    const result = await chatManager.switchThoughtLevel(chatId, level);
+    const lines = [
+      result.changed ? `已切换思考强度: ${result.level}` : `当前已是思考强度: ${result.level}`,
+      result.appliedImmediately ? '已立即在当前会话生效。' : '将在下次发送消息创建会话时生效。',
+    ];
+    await messageService.sendTextMessage(chatId, lines.join('\n'));
+  } catch (error: any) {
+    await messageService.sendTextMessage(chatId, `切换思考强度失败: ${error?.message ?? String(error)}`);
+  }
+}
+
 async function executeMenuAction(chatId: string, action: MenuAction): Promise<void> {
   if (action.type === 'resume_session') {
     const result = await resumeSessionTarget(chatId, {
@@ -337,6 +523,16 @@ async function executeMenuAction(chatId: string, action: MenuAction): Promise<vo
 
   if (action.type === 'switch_model') {
     await applyModelSwitch(chatId, action.modelId);
+    return;
+  }
+
+  if (action.type === 'switch_mode') {
+    await applyModeSwitch(chatId, action.modeId);
+    return;
+  }
+
+  if (action.type === 'switch_thought_level') {
+    await applyThoughtLevelSwitch(chatId, action.level);
     return;
   }
 
@@ -514,6 +710,94 @@ export async function handleMessageCommand(
     return { kind: 'command' };
   }
 
+  if (text === '/mode') {
+    if (!chatManager.supportsModeSelection(chatId)) {
+      const provider = chatManager.getProvider(chatId);
+      await messageService.sendTextMessage(
+        chatId,
+        `当前 provider (${provider}) 暂不支持 /mode 切换执行模式。`,
+      );
+      return { kind: 'command' };
+    }
+
+    try {
+      const menu = await buildModeMenu(chatId);
+      if (!menu) {
+        await messageService.sendTextMessage(chatId, '暂无可选执行模式。');
+        return { kind: 'command' };
+      }
+
+      await sendMenu(chatId, menu);
+    } catch (error: any) {
+      await messageService.sendTextMessage(chatId, `获取执行模式列表失败: ${error?.message ?? String(error)}`);
+    }
+    return { kind: 'command' };
+  }
+
+  if (text.startsWith('/mode ')) {
+    if (!chatManager.supportsModeSelection(chatId)) {
+      const provider = chatManager.getProvider(chatId);
+      await messageService.sendTextMessage(
+        chatId,
+        `当前 provider (${provider}) 暂不支持 /mode 切换执行模式。`,
+      );
+      return { kind: 'command' };
+    }
+
+    const input = text.slice(6).trim();
+    if (!input) {
+      await messageService.sendTextMessage(chatId, '用法: /mode 或 /mode <default|accept-edits|plan>');
+      return { kind: 'command' };
+    }
+
+    await applyModeSwitch(chatId, input);
+    return { kind: 'command' };
+  }
+
+  if (text === '/think' || text === '/effort') {
+    if (!chatManager.supportsThoughtLevel(chatId)) {
+      const provider = chatManager.getProvider(chatId);
+      await messageService.sendTextMessage(
+        chatId,
+        `当前 provider (${provider}) 暂不支持 /think（/effort）切换思考强度。`,
+      );
+      return { kind: 'command' };
+    }
+
+    try {
+      const menu = await buildThoughtLevelMenu(chatId);
+      if (!menu) {
+        await messageService.sendTextMessage(chatId, '当前模型暂无可选思考强度。');
+        return { kind: 'command' };
+      }
+
+      await sendMenu(chatId, menu);
+    } catch (error: any) {
+      await messageService.sendTextMessage(chatId, `获取思考强度列表失败: ${error?.message ?? String(error)}`);
+    }
+    return { kind: 'command' };
+  }
+
+  if (text.startsWith('/think ') || text.startsWith('/effort ')) {
+    if (!chatManager.supportsThoughtLevel(chatId)) {
+      const provider = chatManager.getProvider(chatId);
+      await messageService.sendTextMessage(
+        chatId,
+        `当前 provider (${provider}) 暂不支持 /think（/effort）切换思考强度。`,
+      );
+      return { kind: 'command' };
+    }
+
+    const input = text.slice(text.indexOf(' ') + 1).trim();
+    if (!input) {
+      await messageService.sendTextMessage(chatId, '用法: /think 或 /think <low|medium|high|xhigh>');
+      return { kind: 'command' };
+    }
+
+    await applyThoughtLevelSwitch(chatId, input);
+    return { kind: 'command' };
+  }
+
   if (text === '/debug') {
     const info = chatManager.getDebugInfo();
     await messageService.sendCardMessage(chatId, info);
@@ -653,7 +937,7 @@ export async function handleMessageCommand(
     return { kind: 'command' };
   }
 
-  if (text.startsWith('/')) {
+  if (text.startsWith('/') && !isPassthroughAgentSlashCommand(chatId, text)) {
     await messageService.sendTextMessage(chatId, `未知命令: ${text.split(' ')[0]}\n输入 /help 查看可用命令。`);
     return { kind: 'command' };
   }

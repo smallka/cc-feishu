@@ -7,6 +7,9 @@ export interface ProviderCapabilities {
   supportsImage: boolean;
   supportsFile: boolean;
   supportsModelSelection: boolean;
+  supportsModeSelection: boolean;
+  supportsThoughtLevel: boolean;
+  supportsNativeSlashCommands: boolean;
 }
 
 export const AGENT_PROVIDERS: readonly AgentProvider[] = ['claude', 'codex', 'agy'];
@@ -19,6 +22,9 @@ const PROVIDER_CAPABILITIES: Record<AgentProvider, ProviderCapabilities> = {
     supportsImage: false,
     supportsFile: false,
     supportsModelSelection: false,
+    supportsModeSelection: false,
+    supportsThoughtLevel: false,
+    supportsNativeSlashCommands: false,
   },
   codex: {
     displayName: 'Codex',
@@ -27,6 +33,9 @@ const PROVIDER_CAPABILITIES: Record<AgentProvider, ProviderCapabilities> = {
     supportsImage: true,
     supportsFile: true,
     supportsModelSelection: false,
+    supportsModeSelection: false,
+    supportsThoughtLevel: false,
+    supportsNativeSlashCommands: false,
   },
   agy: {
     displayName: 'AGY',
@@ -35,6 +44,9 @@ const PROVIDER_CAPABILITIES: Record<AgentProvider, ProviderCapabilities> = {
     supportsImage: true,
     supportsFile: true,
     supportsModelSelection: true,
+    supportsModeSelection: true,
+    supportsThoughtLevel: true,
+    supportsNativeSlashCommands: true,
   },
 };
 

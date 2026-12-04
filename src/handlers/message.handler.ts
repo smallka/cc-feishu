@@ -11,6 +11,7 @@ import {
   getInvalidBindingText,
   getInvalidStoredBinding,
   handleMessageCommand,
+  isPassthroughAgentSlashCommand,
   logLongProcessing,
 } from '../bot/message-command-router';
 import { ChatWorkloadQueue } from '../bot/chat-workload-queue';
@@ -326,6 +327,10 @@ async function handleControlMessage(task: ParsedMessageTask): Promise<boolean> {
   if (text === '/stat') {
     await handleImmediateStatus(task);
     return true;
+  }
+
+  if (text.startsWith('/') && isPassthroughAgentSlashCommand(chatId, text)) {
+    return false;
   }
 
   if (!text.startsWith('/') && !hasActiveMenuSelection) {

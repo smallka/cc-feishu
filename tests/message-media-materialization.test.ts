@@ -17,7 +17,7 @@ import type { MessageEvent } from '../src/handlers/message-intake';
 function createEvent(
   messageId: string,
   chatId: string,
-  messageType: 'text' | 'image' | 'file',
+  messageType: 'text' | 'image' | 'file' | 'post',
   content: string,
 ): MessageEvent {
   return {
@@ -65,7 +65,9 @@ async function main(): Promise<void> {
       if (imageKey === 'img_fail') {
         throw new Error('image download failed');
       }
-      return 'C:\\work\\cc-feishu\\tmp\\image.png';
+      return imageKey === 'img_ok'
+        ? 'C:\\work\\cc-feishu\\tmp\\image.png'
+        : `C:\\work\\cc-feishu\\tmp\\${imageKey}.png`;
     }) as typeof messageService.downloadMessageImage;
     messageService.downloadMessageFile = (async (_messageId: string, fileKey: string, _fileName?: string) => {
       fileDownloadCount += 1;
@@ -170,6 +172,60 @@ async function main(): Promise<void> {
     assert.equal(imageDownloadCount, 3);
     assert.deepEqual(materializedImageTask?.imagePaths, ['C:\\work\\cc-feishu\\tmp\\image.png']);
     assert.equal(materializedImageTask?.text, '用户发送了一张图片，请结合图片内容继续处理当前请求。');
+
+    // Text-only post works even on Claude (no image download)
+    const claudeTextPost = parseMessageTask(
+      createEvent('om_post_text_claude', 'oc_media_claude', 'post', JSON.stringify({
+        content: [[{ tag: 'text', text: '仅文本富文本' }]],
+      })),
+    );
+    assert.ok(claudeTextPost);
+    const materializedClaudeTextPost = await materializeQueuedTask(claudeTextPost);
+    assert.equal(materializedClaudeTextPost?.text, '仅文本富文本');
+    assert.equal(materializedClaudeTextPost?.imagePaths, undefined);
+
+    // Image-bearing post on Claude is rejected cleanly without downloading
+    const claudeImgPost = parseMessageTask(
+      createEvent('om_post_img_claude', 'oc_media_claude', 'post', JSON.stringify({
+        content: [
+          [{ tag: 'text', text: '看图' }],
+          [{ tag: 'img', image_key: 'img_c1' }],
+        ],
+      })),
+    );
+    assert.ok(claudeImgPost);
+    assert.equal(await materializeQueuedTask(claudeImgPost), null);
+    assert.equal(imageDownloadCount, 3);
+    assert.equal(sentTexts.at(-1), '当前仅 Codex / AGY 支持图片消息，请先使用 /agent 切换到 Codex / AGY。');
+
+    // Multi-image post on AGY downloads all images and preserves user text
+    const agyPost = parseMessageTask(
+      createEvent('om_post_agy_multi', 'oc_media_agy', 'post', JSON.stringify({
+        content: [
+          [{ tag: 'text', text: '对比这两张截图的差异' }],
+          [{ tag: 'img', image_key: 'img_p1' }, { tag: 'img', image_key: 'img_p2' }],
+        ],
+      })),
+    );
+    assert.ok(agyPost);
+    const materializedAgyPost = await materializeQueuedTask(agyPost);
+    assert.equal(imageDownloadCount, 5);
+    assert.equal(materializedAgyPost?.messageType, 'post');
+    assert.equal(materializedAgyPost?.text, '对比这两张截图的差异');
+    assert.deepEqual(materializedAgyPost?.imagePaths, [
+      'C:\\work\\cc-feishu\\tmp\\img_p1.png',
+      'C:\\work\\cc-feishu\\tmp\\img_p2.png',
+    ]);
+
+    // Post image download failure sends error notice and drops task
+    const failedPost = parseMessageTask(
+      createEvent('om_post_fail', 'oc_media_agy', 'post', JSON.stringify({
+        content: [[{ tag: 'img', image_key: 'img_fail' }]],
+      })),
+    );
+    assert.ok(failedPost);
+    assert.equal(await materializeQueuedTask(failedPost), null);
+    assert.equal(sentTexts.at(-1), '图片下载失败，请稍后重试。');
 
     console.log('message-media-materialization.test.ts passed');
   } finally {

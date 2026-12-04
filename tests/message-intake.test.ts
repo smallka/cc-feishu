@@ -68,6 +68,63 @@ function main(): void {
   assert.equal(parseMessageTask(createEvent('file', '{bad-json')), null);
   assert.equal(parseMessageTask(createEvent('audio', JSON.stringify({ file_key: 'audio_key' }))), null);
 
+  // Feishu post rich text (direct shape with title, text, link, code_block, and multiple deduplicated images)
+  const postEvent = createEvent('post', JSON.stringify({
+    title: '报错排查',
+    content: [
+      [
+        { tag: 'at', user_id: 'ou_bot', user_name: '家喵' },
+        { tag: 'text', text: '帮我看下这两张图 ' },
+        { tag: 'a', text: '文档', href: 'https://example.com/doc' },
+      ],
+      [
+        { tag: 'img', image_key: 'img_1' },
+        { tag: 'img', image_key: 'img_2' },
+        { tag: 'img', image_key: 'img_1' },
+      ],
+      [
+        { tag: 'code_block', language: 'ts', text: 'const x = 1;' },
+      ],
+    ],
+  }));
+  const parsedPost = parseMessageTask(postEvent);
+  assert.ok(parsedPost);
+  assert.equal(parsedPost.messageType, 'post');
+  assert.deepEqual(parsedPost.imageKeys, ['img_1', 'img_2']);
+  assert.match(parsedPost.text, /报错排查/);
+  assert.match(parsedPost.text, /帮我看下这两张图 文档 \(https:\/\/example\.com\/doc\)/);
+  assert.match(parsedPost.text, /```ts\nconst x = 1;\n```/);
+
+  // Locale-wrapped post with multiple images only (default multi-image prompt)
+  const localePostEvent = createEvent('post', JSON.stringify({
+    zh_cn: {
+      title: '',
+      content: [[
+        { tag: 'img', image_key: 'img_a' },
+        { tag: 'img', image_key: 'img_b' },
+      ]],
+    },
+  }));
+  const parsedLocalePost = parseMessageTask(localePostEvent);
+  assert.ok(parsedLocalePost);
+  assert.equal(parsedLocalePost.messageType, 'post');
+  assert.deepEqual(parsedLocalePost.imageKeys, ['img_a', 'img_b']);
+  assert.equal(parsedLocalePost.text, '用户发送了多张图片，请结合图片内容继续处理当前请求。');
+
+  // Text-only post
+  const textOnlyPostEvent = createEvent('post', JSON.stringify({
+    content: [[{ tag: 'text', text: '纯富文本提问' }]],
+  }));
+  const parsedTextOnlyPost = parseMessageTask(textOnlyPostEvent);
+  assert.deepEqual(parsedTextOnlyPost, {
+    data: textOnlyPostEvent,
+    text: '纯富文本提问',
+    messageType: 'post',
+  });
+
+  assert.equal(parseMessageTask(createEvent('post', JSON.stringify({ content: [[]] }))), null);
+  assert.equal(parseMessageTask(createEvent('post', '{bad-json')), null);
+
   console.log('message-intake.test.ts passed');
 }
 

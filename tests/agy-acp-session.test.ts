@@ -377,7 +377,159 @@ async function main(): Promise<void> {
     assert.equal(badModelSession.isAlive(), false);
   }
 
-  // 8. Broken state check
+  // 8. Session-level updates outside active turn, setMode, setThoughtLevel, model-family setModel, and usage tracking
+  {
+    const session = new AgyAcpSession({ workingDirectory: '/tmp/repo' });
+    const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
+
+    (session as any).state = 'ready';
+    (session as any).sessionId = 'sess-cfg';
+    (session as any).availableModels = [
+      { modelId: 'gemini-4-neon-low', name: 'Gemini 4 Neon (Low)' },
+      { modelId: 'gemini-4-neon-xhigh', name: 'Gemini 4 Neon (XHigh)' },
+      { modelId: 'gemini-3.1-pro-low', name: 'Gemini 3.1 Pro (Low)' },
+    ];
+    (session as any).availableModes = [
+      { modeId: 'default', name: 'Default' },
+      { modeId: 'plan', name: 'Plan' },
+    ];
+    (session as any).configOptions = [
+      {
+        id: 'model',
+        currentValue: 'gemini-3.1-pro',
+        options: [
+          { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+          { value: 'gemini-3.1-pro', name: 'Gemini 3.1 Pro' },
+        ],
+      },
+      {
+        id: 'thought_level',
+        currentValue: 'low',
+        options: [
+          { value: 'low', name: 'Low' },
+          { value: 'high', name: 'High' },
+        ],
+      },
+    ];
+    (session as any).rpcClient = {
+      request(method: string, params: Record<string, unknown>) {
+        calls.push({ method, params });
+        if (method === 'session/set_config_option' && params.configId === 'model') {
+          return Promise.resolve({
+            configOptions: [
+              {
+                id: 'model',
+                currentValue: 'gemini-4-neon',
+                options: [
+                  { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+                  { value: 'gemini-3.1-pro', name: 'Gemini 3.1 Pro' },
+                ],
+              },
+              {
+                id: 'thought_level',
+                currentValue: 'low',
+                options: [
+                  { value: 'low', name: 'Low' },
+                  { value: 'xhigh', name: 'Extra' },
+                ],
+              },
+            ],
+          });
+        }
+        if (method === 'session/set_config_option' && params.configId === 'thought_level') {
+          return Promise.resolve({
+            configOptions: [
+              {
+                id: 'model',
+                currentValue: 'gemini-4-neon',
+                options: [
+                  { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+                  { value: 'gemini-3.1-pro', name: 'Gemini 3.1 Pro' },
+                ],
+              },
+              {
+                id: 'thought_level',
+                currentValue: 'xhigh',
+                options: [
+                  { value: 'low', name: 'Low' },
+                  { value: 'xhigh', name: 'Extra' },
+                ],
+              },
+            ],
+          });
+        }
+        if (method === 'session/prompt') {
+          return Promise.resolve({
+            stopReason: 'end_turn',
+            usage: { inputTokens: 120, outputTokens: 30, totalTokens: 150 },
+          });
+        }
+        return Promise.resolve({});
+      },
+      notify() {},
+    };
+
+    // Notifications arriving while idle (activeTurn === null) MUST still update state
+    (session as any).handleRpcNotification('session/update', {
+      sessionId: 'sess-cfg',
+      update: {
+        sessionUpdate: 'available_commands_update',
+        availableCommands: [
+          { name: 'compact', description: 'Compact history' },
+          { name: '/plan', description: 'Plan mode' },
+        ],
+      },
+    });
+    (session as any).handleRpcNotification('session/update', {
+      sessionId: 'sess-cfg',
+      update: {
+        sessionUpdate: 'usage_update',
+        used: 2048,
+        size: 1048576,
+      },
+    });
+    (session as any).handleRpcNotification('session/update', {
+      sessionId: 'sess-cfg',
+      update: {
+        sessionUpdate: 'current_mode_update',
+        currentModeId: 'plan',
+      },
+    });
+
+    assert.deepEqual(session.getAvailableCommands().map((c) => c.name), ['compact', 'plan']);
+    assert.equal(session.getCurrentModeId(), 'plan');
+    assert.deepEqual(session.getUsage(), { contextUsed: 2048, contextSize: 1048576 });
+
+    // Switching model family via session/set_config_option updates thought_level options and derived modelId
+    await session.setModel('gemini-4-neon');
+    assert.equal(session.getCurrentModelFamily(), 'gemini-4-neon');
+    assert.equal(session.getCurrentModelId(), 'gemini-4-neon-low');
+
+    await assert.rejects(session.setThoughtLevel('invalid_level'), /不支持思考强度/);
+    await session.setThoughtLevel('xhigh');
+    assert.equal(session.getCurrentThoughtLevel(), 'xhigh');
+    assert.equal(session.getCurrentModelId(), 'gemini-4-neon-xhigh');
+
+    await assert.rejects(session.setMode('bad-mode'), /不支持的模式/);
+    await session.setMode('default');
+    assert.equal(session.getCurrentModeId(), 'default');
+
+    // Prompt usage accumulates into session usage snapshot
+    await session.sendMessage('count tokens');
+    assert.deepEqual(session.getUsage(), {
+      contextUsed: 2048,
+      contextSize: 1048576,
+      lastInputTokens: 120,
+      lastOutputTokens: 30,
+      lastTotalTokens: 150,
+      totalTokens: 150,
+    });
+    assert.ok(calls.some((c) => c.method === 'session/set_config_option' && c.params.configId === 'model'));
+    assert.ok(calls.some((c) => c.method === 'session/set_config_option' && c.params.configId === 'thought_level'));
+    assert.ok(calls.some((c) => c.method === 'session/set_mode' && c.params.modeId === 'default'));
+  }
+
+  // 9. Broken state check
   {
     const session = new AgyAcpSession({ workingDirectory: '/tmp/repo' });
     assert.equal(session.isAlive(), true);

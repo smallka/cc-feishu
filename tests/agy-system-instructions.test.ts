@@ -71,6 +71,9 @@ async function main(): Promise<void> {
       assert.match(instructions ?? '', /飞书 Bot/);
       assert.match(instructions ?? '', /上传并发送到当前飞书会话是默认交付动作/);
       assert.match(instructions ?? '', /当前飞书会话 chat_id: oc_agy_chat/);
+      assert.match(instructions ?? '', /lark-cli im \+messages-send --as bot --chat-id oc_agy_chat --file/);
+      assert.match(instructions ?? '', /lark-cli im \+messages-send --as bot --chat-id oc_agy_chat --image/);
+      assert.match(instructions ?? '', /相对路径/);
     } finally {
       loaded.restore();
     }

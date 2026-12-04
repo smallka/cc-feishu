@@ -76,8 +76,49 @@ export interface AcpSetModelParams {
   modelId: string;
 }
 
+export interface AcpSetModeParams {
+  sessionId: string;
+  modeId: string;
+}
+
+export interface AcpSetConfigOptionParams {
+  sessionId: string;
+  configId: string;
+  value: string;
+}
+
 export interface AcpModelInfo {
   modelId: string;
+  name?: string;
+  description?: string;
+}
+
+export interface AcpModeInfo {
+  id: string;
+  name?: string;
+  description?: string;
+}
+
+export interface AcpConfigOptionValue {
+  value: string;
+  name?: string;
+  description?: string;
+}
+
+export interface AcpConfigOption {
+  id: string;
+  name?: string;
+  category?: string;
+  type?: string;
+  currentValue?: string;
+  options?: AcpConfigOptionValue[];
+}
+
+export interface AcpSetConfigOptionResult {
+  configOptions?: AcpConfigOption[];
+}
+
+export interface AcpAvailableCommand {
   name?: string;
   description?: string;
 }
@@ -86,11 +127,13 @@ export interface AcpNewSessionResult {
   sessionId?: string;
   modes?: {
     currentModeId?: string;
+    availableModes?: AcpModeInfo[];
   };
   models?: {
     availableModels?: AcpModelInfo[];
     currentModelId?: string;
   };
+  configOptions?: AcpConfigOption[];
 }
 
 export interface AcpSessionListParams {
@@ -155,6 +198,11 @@ export interface AcpSessionUpdatePayload {
   title?: string;
   status?: string;
   toolCallId?: string;
+  availableCommands?: AcpAvailableCommand[];
+  configOptions?: AcpConfigOption[];
+  currentModeId?: string;
+  used?: number;
+  size?: number;
   _meta?: AcpSessionUpdateMeta;
 }
 

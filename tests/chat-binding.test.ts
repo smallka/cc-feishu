@@ -187,6 +187,8 @@ async function main(): Promise<void> {
       stateStore.setChatState('oc_unbound_agy', {
         provider: 'agy',
         modelOverride: 'gemini-4-neon-high',
+        modeOverride: 'plan',
+        thoughtLevelOverride: 'xhigh',
         sessionId: 'agy-persisted-1',
         lastActiveAt: new Date('2026-05-16T09:00:00+08:00').getTime(),
       });
@@ -196,9 +198,18 @@ async function main(): Promise<void> {
       const loaded = reloadedStateStore.getChatState('oc_unbound_agy');
       assert.equal(loaded?.provider, 'agy');
       assert.equal(loaded?.modelOverride, 'gemini-4-neon-high');
+      assert.equal(loaded?.modeOverride, 'plan');
+      assert.equal(loaded?.thoughtLevelOverride, 'xhigh');
       assert.equal(loaded?.sessionId, 'agy-persisted-1');
 
-      const capturedOptions: Array<{ provider?: string; cwd: string; resumeSessionId?: string; modelOverride?: string }> = [];
+      const capturedOptions: Array<{
+        provider?: string;
+        cwd: string;
+        resumeSessionId?: string;
+        modelOverride?: string;
+        modeOverride?: string;
+        thoughtLevelOverride?: string;
+      }> = [];
       let currentNow = new Date('2026-05-16T10:00:00+08:00').getTime();
       const hydratedManager = new ChatManager({
         bindingStore: reloadedStateStore,
@@ -229,12 +240,14 @@ async function main(): Promise<void> {
       assert.match(hydratedManager.getSessionInfo('oc_unbound_agy'), /Provider: agy/);
       assert.match(hydratedManager.getSessionInfo('oc_unbound_agy'), /模型: gemini-4-neon-high/);
 
-      // Same workday resumes persisted sessionId with persisted modelOverride
+      // Same workday resumes persisted sessionId with persisted model/mode/thoughtLevel overrides
       await hydratedManager.sendMessage('oc_unbound_agy', '继续刚才的内容');
       assert.equal(capturedOptions.length, 1);
       assert.equal(capturedOptions[0].provider, 'agy');
       assert.equal(capturedOptions[0].resumeSessionId, 'agy-persisted-1');
       assert.equal(capturedOptions[0].modelOverride, 'gemini-4-neon-high');
+      assert.equal(capturedOptions[0].modeOverride, 'plan');
+      assert.equal(capturedOptions[0].thoughtLevelOverride, 'xhigh');
 
       // Cross workday after another restart starts a fresh session while preserving provider & modelOverride
       currentNow = new Date('2026-05-17T08:00:00+08:00').getTime();

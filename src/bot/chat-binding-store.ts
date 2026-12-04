@@ -11,6 +11,8 @@ export interface ChatBinding {
 export interface PersistedChatState {
   provider?: AgentProvider;
   modelOverride?: string;
+  modeOverride?: string;
+  thoughtLevelOverride?: string;
   sessionId?: string;
   lastActiveAt?: number;
   updatedAt: string;
@@ -73,6 +75,12 @@ export class ChatBindingStore {
       ...(input.provider && VALID_PROVIDERS.has(input.provider) ? { provider: input.provider } : {}),
       ...(typeof input.modelOverride === 'string' && input.modelOverride.trim()
         ? { modelOverride: input.modelOverride.trim() }
+        : {}),
+      ...(typeof input.modeOverride === 'string' && input.modeOverride.trim()
+        ? { modeOverride: input.modeOverride.trim() }
+        : {}),
+      ...(typeof input.thoughtLevelOverride === 'string' && input.thoughtLevelOverride.trim()
+        ? { thoughtLevelOverride: input.thoughtLevelOverride.trim() }
         : {}),
       ...(typeof input.sessionId === 'string' && input.sessionId.trim()
         ? { sessionId: input.sessionId.trim() }
@@ -144,6 +152,12 @@ function normalizePersistedChatState(raw: PersistedChatState): PersistedChatStat
   const modelOverride = typeof raw.modelOverride === 'string' && raw.modelOverride.trim()
     ? raw.modelOverride.trim()
     : undefined;
+  const modeOverride = typeof raw.modeOverride === 'string' && raw.modeOverride.trim()
+    ? raw.modeOverride.trim()
+    : undefined;
+  const thoughtLevelOverride = typeof raw.thoughtLevelOverride === 'string' && raw.thoughtLevelOverride.trim()
+    ? raw.thoughtLevelOverride.trim()
+    : undefined;
   const sessionId = typeof raw.sessionId === 'string' && raw.sessionId.trim()
     ? raw.sessionId.trim()
     : undefined;
@@ -151,13 +165,15 @@ function normalizePersistedChatState(raw: PersistedChatState): PersistedChatStat
     ? raw.lastActiveAt
     : undefined;
 
-  if (!provider && !modelOverride && !sessionId && lastActiveAt === undefined) {
+  if (!provider && !modelOverride && !modeOverride && !thoughtLevelOverride && !sessionId && lastActiveAt === undefined) {
     return null;
   }
 
   return {
     ...(provider ? { provider } : {}),
     ...(modelOverride ? { modelOverride } : {}),
+    ...(modeOverride ? { modeOverride } : {}),
+    ...(thoughtLevelOverride ? { thoughtLevelOverride } : {}),
     ...(sessionId ? { sessionId } : {}),
     ...(lastActiveAt !== undefined ? { lastActiveAt } : {}),
     updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : '',

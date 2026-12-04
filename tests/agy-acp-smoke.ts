@@ -15,7 +15,7 @@ const {
 } = require('../src/agy/session') as typeof import('../src/agy/session');
 const {
   clearAgyModelCatalogCache,
-  queryAgyModelsViaEphemeralProcess,
+  queryAgyCatalogViaEphemeralProcess,
   queryAgySessionsViaEphemeralProcess,
 } = require('../src/agy/session-history') as typeof import('../src/agy/session-history');
 const { resolveAgyLaunchConfig } = require('../src/agy/launch') as typeof import('../src/agy/launch');
@@ -203,22 +203,25 @@ async function main(): Promise<void> {
   let session2: InstanceType<typeof AgyAcpSession> | null = null;
 
   try {
-    // 0. Ephemeral cold /model query returns model catalog and leaves ZERO ghost sessions
+    // 0. Ephemeral cold catalog query returns model families, modes, thoughtLevels, and flat models with ZERO ghost sessions
     clearAgyModelCatalogCache();
-    const coldModels = await queryAgyModelsViaEphemeralProcess({
+    const coldCatalog = await queryAgyCatalogViaEphemeralProcess({
       cwd: workingDirectory,
       commandOverride: launchConfig.executablePath,
       authMethodId: 'gemini-api-key',
       env: smokeEnv,
     });
-    assert.ok(coldModels.length > 0, 'expected cold ephemeral model query to return models');
+    assert.ok(coldCatalog.models.length > 0, 'expected cold ephemeral catalog query to return flat models');
+    assert.ok(coldCatalog.modelFamilies.length > 0, 'expected cold ephemeral catalog query to return modelFamilies');
+    assert.ok(coldCatalog.modes.some((m) => m.modeId === 'plan'), 'expected cold catalog to include plan mode');
+    assert.ok(coldCatalog.thoughtLevels.length > 0, 'expected cold catalog to include thoughtLevels');
     const sessionsBeforeChat = await queryAgySessionsViaEphemeralProcess({
       cwd: workingDirectory,
       commandOverride: launchConfig.executablePath,
       authMethodId: 'gemini-api-key',
       env: smokeEnv,
     });
-    assert.equal(sessionsBeforeChat.length, 0, 'cold model query must leave zero ghost sessions');
+    assert.equal(sessionsBeforeChat.length, 0, 'cold catalog query must leave zero ghost sessions');
 
     session1 = new AgyAcpSession({
       workingDirectory,
@@ -255,15 +258,42 @@ async function main(): Promise<void> {
     );
     assert.equal(session1.isAlive(), true, 'bad image must keep live ACP session intact');
 
-    // 2. Dynamic model catalog, invalid model guard, & runtime session/set_model
+    // 2. Dynamic model catalog, model family + thought_level + mode switching, native commands & usage
     const models = await session1.getAvailableModels();
     assert.ok(models.length > 0, 'expected non-empty availableModels');
+    const families = await session1.getModelFamilyOptions();
+    assert.ok(families.length > 0, 'expected non-empty modelFamilies');
     await assert.rejects(
       session1.setModel('non-existent-model-xyz'),
       (error: unknown) => error instanceof AgyInvalidModelError,
     );
     assert.equal(session1.isAlive(), true, 'invalid setModel must keep live ACP session intact');
-    const targetModel = models.find((m) => m.modelId !== 'gemini-4-hydrogen-medium')?.modelId;
+
+    // Switch model family via session/set_config_option, then switch thought_level and mode
+    await session1.setModel('gemini-4-neon');
+    assert.equal(session1.getCurrentModelFamily(), 'gemini-4-neon');
+    await session1.setThoughtLevel('xhigh');
+    assert.equal(session1.getCurrentThoughtLevel(), 'xhigh');
+    assert.equal(session1.getCurrentModelId(), 'gemini-4-neon-xhigh');
+
+    await session1.setMode('plan');
+    assert.equal(session1.getCurrentModeId(), 'plan');
+    await session1.setMode('default');
+    assert.equal(session1.getCurrentModeId(), 'default');
+
+    // Verify native slash commands & usage were captured from session/update notifications
+    const commands = session1.getAvailableCommands();
+    assert.ok(
+      commands.some((cmd) => cmd.name === 'compact') && commands.some((cmd) => cmd.name === 'plan'),
+      `expected available_commands_update to include compact & plan, got ${commands.map((c) => c.name).join(',')}`,
+    );
+    const usage = session1.getUsage();
+    assert.ok(
+      usage && typeof usage.contextSize === 'number' && usage.contextSize > 0,
+      `expected usage_update contextSize > 0, got ${JSON.stringify(usage)}`,
+    );
+
+    const targetModel = models.find((m) => m.modelId !== 'gemini-4-neon-xhigh')?.modelId;
     assert.ok(targetModel, 'expected an alternate modelId to switch to');
     await session1.setModel(targetModel);
     assert.equal(session1.getCurrentModelId(), targetModel);

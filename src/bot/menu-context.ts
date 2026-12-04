@@ -7,7 +7,9 @@ export type MenuAction =
   | { type: 'create_cwd'; cwd: string }
   | { type: 'switch_cwd'; cwd: string }
   | { type: 'switch_provider'; provider: AgentProvider }
-  | { type: 'switch_model'; modelId: string; modelName?: string };
+  | { type: 'switch_model'; modelId: string; modelName?: string }
+  | { type: 'switch_mode'; modeId: string; modeName?: string }
+  | { type: 'switch_thought_level'; level: string; levelName?: string };
 
 export interface MenuItem {
   index: number;
@@ -16,7 +18,7 @@ export interface MenuItem {
 }
 
 export interface MenuContext {
-  kind: 'resume' | 'agent' | 'cwd' | 'model';
+  kind: 'resume' | 'agent' | 'cwd' | 'model' | 'mode' | 'thought_level';
   title: string;
   description?: string;
   items: MenuItem[];

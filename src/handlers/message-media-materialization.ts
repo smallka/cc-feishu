@@ -27,6 +27,10 @@ export async function materializeQueuedTask(task: ParsedMessageTask): Promise<Qu
     return materializeFileTask(task);
   }
 
+  if (task.messageType === 'post') {
+    return materializePostTask(task);
+  }
+
   return null;
 }
 
@@ -60,6 +64,39 @@ async function materializeImageTask(task: ParsedMessageTask): Promise<QueuedMess
     await messageService.sendTextMessage(chatId, '图片下载失败，请稍后重试。');
     return null;
   }
+}
+
+async function materializePostTask(task: ParsedMessageTask): Promise<QueuedMessageTask | null> {
+  const { message } = task.data;
+  const chatId = message.chat_id;
+  const imageKeys = task.imageKeys ?? [];
+
+  if (imageKeys.length === 0) {
+    return createQueuedTask(task, task.text);
+  }
+
+  if (!(await ensureMediaProviderSupport(chatId, 'image'))) {
+    return null;
+  }
+
+  const imagePaths: string[] = [];
+  for (const imageKey of imageKeys) {
+    try {
+      const imagePath = await messageService.downloadMessageImage(message.message_id, imageKey);
+      imagePaths.push(imagePath);
+    } catch (error) {
+      logger.error('Failed to download post image message resource', {
+        messageId: message.message_id,
+        chatId,
+        imageKey,
+        error,
+      });
+      await messageService.sendTextMessage(chatId, '图片下载失败，请稍后重试。');
+      return null;
+    }
+  }
+
+  return createQueuedTask(task, task.text, imagePaths);
 }
 
 async function materializeFileTask(task: ParsedMessageTask): Promise<QueuedMessageTask | null> {

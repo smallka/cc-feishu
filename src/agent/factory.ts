@@ -12,6 +12,8 @@ export interface CreateAgentOptions {
   cwd: string;
   resumeSessionId?: string;
   modelOverride?: string;
+  modeOverride?: string;
+  thoughtLevelOverride?: string;
 }
 
 export function createAgent(options: CreateAgentOptions): ChatAgent {
@@ -19,7 +21,14 @@ export function createAgent(options: CreateAgentOptions): ChatAgent {
     case 'codex':
       return new CodexAgent(options.chatId, options.cwd, options.resumeSessionId);
     case 'agy':
-      return new AgyAgent(options.chatId, options.cwd, options.resumeSessionId, options.modelOverride);
+      return new AgyAgent(
+        options.chatId,
+        options.cwd,
+        options.resumeSessionId,
+        options.modelOverride,
+        options.modeOverride,
+        options.thoughtLevelOverride,
+      );
     case 'claude':
     default:
       return new ClaudeAgent(options.chatId, options.cwd, options.resumeSessionId);

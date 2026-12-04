@@ -1,6 +1,10 @@
 import type { SessionSummary } from '../agent/session-history';
 import type {
+  AgentConfigSelectOption,
+  AgentModeOption,
   AgentModelOption,
+  AgentSlashCommand,
+  AgentUsageSnapshot,
   ChatAgent,
   OnErrorCallback,
   OnResponseCallback,
@@ -66,7 +70,14 @@ export class AgyAgent implements ChatAgent {
   private onResponseCallback: OnResponseCallback | null = null;
   private onErrorCallback: OnErrorCallback | null = null;
 
-  constructor(chatId: string, cwd: string, resumeSessionId?: string, modelOverride?: string) {
+  constructor(
+    chatId: string,
+    cwd: string,
+    resumeSessionId?: string,
+    modelOverride?: string,
+    modeOverride?: string,
+    thoughtLevelOverride?: string,
+  ) {
     this.agentId = `agy${++agentCounter}`;
     this.chatId = chatId;
     this.cwd = cwd;
@@ -77,6 +88,8 @@ export class AgyAgent implements ChatAgent {
     this.session = new AgyAcpSession({
       workingDirectory: cwd,
       model: effectiveModel,
+      mode: modeOverride,
+      thoughtLevel: thoughtLevelOverride,
       resumeSessionId,
       commandOverride: launchConfig.executablePath,
       systemInstructionsProvider: () => resolveAgySystemInstructions(this.chatId),
@@ -87,6 +100,8 @@ export class AgyAgent implements ChatAgent {
       agentId: this.agentId,
       cwd,
       model: effectiveModel,
+      mode: modeOverride,
+      thoughtLevel: thoughtLevelOverride,
       executablePath: launchConfig.executablePath,
       requestedResumeSessionId: resumeSessionId,
       resumeSupported: true,
@@ -192,6 +207,20 @@ export class AgyAgent implements ChatAgent {
     return models;
   }
 
+  async getModelFamilyOptions(): Promise<AgentConfigSelectOption[]> {
+    if (this.destroyed) {
+      return [];
+    }
+
+    const families = await this.session.getModelFamilyOptions();
+    this.initialized = true;
+    return families;
+  }
+
+  getCurrentModelFamily(): string | undefined {
+    return this.session.getCurrentModelFamily();
+  }
+
   getCurrentModel(): string | undefined {
     return this.session.getCurrentModelId();
   }
@@ -202,6 +231,58 @@ export class AgyAgent implements ChatAgent {
     }
 
     await this.session.setModel(modelId);
+  }
+
+  async getAvailableModes(): Promise<AgentModeOption[]> {
+    if (this.destroyed) {
+      return [];
+    }
+
+    const modes = await this.session.getAvailableModes();
+    this.initialized = true;
+    return modes;
+  }
+
+  getCurrentMode(): string | undefined {
+    return this.session.getCurrentModeId();
+  }
+
+  async setMode(modeId: string): Promise<void> {
+    if (this.destroyed) {
+      throw new Error('Cannot change mode on a destroyed AGY agent.');
+    }
+
+    await this.session.setMode(modeId);
+  }
+
+  async getAvailableThoughtLevels(): Promise<AgentConfigSelectOption[]> {
+    if (this.destroyed) {
+      return [];
+    }
+
+    const levels = await this.session.getAvailableThoughtLevels();
+    this.initialized = true;
+    return levels;
+  }
+
+  getCurrentThoughtLevel(): string | undefined {
+    return this.session.getCurrentThoughtLevel();
+  }
+
+  async setThoughtLevel(level: string): Promise<void> {
+    if (this.destroyed) {
+      throw new Error('Cannot change thought level on a destroyed AGY agent.');
+    }
+
+    await this.session.setThoughtLevel(level);
+  }
+
+  getAvailableCommands(): AgentSlashCommand[] {
+    return this.session.getAvailableCommands();
+  }
+
+  getUsage(): AgentUsageSnapshot | null {
+    return this.session.getUsage();
   }
 
   interrupt(): boolean {
