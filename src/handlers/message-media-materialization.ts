@@ -1,3 +1,4 @@
+import { getProviderCapabilities, getProvidersSupportingMedia } from '../agent/provider-capabilities';
 import { chatManager } from '../bot/chat-manager';
 import messageService from '../services/message.service';
 import logger from '../utils/logger';
@@ -106,7 +107,9 @@ function createQueuedTask(task: ParsedMessageTask, text: string, imagePaths?: st
 }
 
 async function ensureMediaProviderSupport(chatId: string, messageType: MediaTaskType): Promise<boolean> {
-  if (chatManager.getProvider(chatId) === 'codex') {
+  const capabilities = getProviderCapabilities(chatManager.getProvider(chatId));
+  const supported = messageType === 'image' ? capabilities.supportsImage : capabilities.supportsFile;
+  if (supported) {
     return true;
   }
 
@@ -115,7 +118,15 @@ async function ensureMediaProviderSupport(chatId: string, messageType: MediaTask
 }
 
 function getUnsupportedMediaText(messageType: MediaTaskType): string {
-  return `当前仅 Codex 支持${messageType === 'image' ? '图片' : '文件'}消息，请先使用 /agent 切换到 Codex。`;
+  const label = messageType === 'image' ? '图片' : '文件';
+  const supportedNames = getProvidersSupportingMedia(messageType)
+    .map(provider => getProviderCapabilities(provider).displayName);
+  if (supportedNames.length === 0) {
+    return `当前暂不支持${label}消息。`;
+  }
+
+  const providersText = supportedNames.join(' / ');
+  return `当前仅 ${providersText} 支持${label}消息，请先使用 /agent 切换到 ${providersText}。`;
 }
 
 function buildFilePrompt(filePath: string, fileName?: string): string {

@@ -52,6 +52,9 @@ async function main(): Promise<void> {
       if (chatId === 'oc_media_claude') {
         return 'claude';
       }
+      if (chatId === 'oc_media_gemini') {
+        return 'gemini';
+      }
       return 'codex';
     }) as typeof chatManager.getProvider;
     messageService.sendTextMessage = (async (_chatId: string, text: string) => {
@@ -95,6 +98,14 @@ async function main(): Promise<void> {
     assert.equal(await materializeQueuedTask(unsupportedFileTask), null);
     assert.equal(fileDownloadCount, 0);
     assert.equal(sentTexts.at(-1), '当前仅 Codex 支持文件消息，请先使用 /agent 切换到 Codex。');
+
+    const unsupportedGeminiImageTask = parseMessageTask(
+      createEvent('om_media_gemini_img_unsupported', 'oc_media_gemini', 'image', JSON.stringify({ image_key: 'img_ok' })),
+    );
+    assert.ok(unsupportedGeminiImageTask);
+    assert.equal(await materializeQueuedTask(unsupportedGeminiImageTask), null);
+    assert.equal(imageDownloadCount, 0);
+    assert.equal(sentTexts.at(-1), '当前仅 Codex 支持图片消息，请先使用 /agent 切换到 Codex。');
 
     const imageFailureTask = parseMessageTask(
       createEvent('om_media_img_fail', 'oc_media_codex', 'image', JSON.stringify({ image_key: 'img_fail' })),

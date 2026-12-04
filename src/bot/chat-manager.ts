@@ -1,6 +1,7 @@
 import logger from '../utils/logger';
 import messageService from '../services/message.service';
 import { createAgent, type CreateAgentOptions } from '../agent/factory';
+import { getProviderCapabilities } from '../agent/provider-capabilities';
 import type { AgentProvider } from '../config';
 import type { ChatAgent, SendMessageOptions } from '../agent/types';
 import type { DirectorySummary, SessionSummary, SessionTarget } from '../agent/session-history';
@@ -121,7 +122,7 @@ export class ChatManager {
 
   supportsSessionResume(chatId: string): boolean {
     const provider = this.getChatProvider(chatId);
-    return provider === 'claude' || provider === 'codex';
+    return getProviderCapabilities(provider).supportsSessionResume;
   }
 
   async sendMessage(chatId: string, text: string, options?: SendMessageOptions): Promise<void> {
@@ -262,7 +263,7 @@ export class ChatManager {
       `- 运行时长: ${formatDuration(uptime)}`,
     ];
 
-    if (provider === 'codex') {
+    if (getProviderCapabilities(provider).supportsIdleReclaim) {
       lines.push(
         `- 空闲时长: ${formatDuration(idleFor)}`,
         `- 空闲回收: ${formatDuration(this.agentIdleTtlMs / 1000)}`,
@@ -336,8 +337,10 @@ export class ChatManager {
       case 'codex':
         return getCodexRecentDirectories(limit);
       case 'claude':
-      default:
         return getClaudeRecentDirectories(limit);
+      case 'gemini':
+      default:
+        return [];
     }
   }
 
@@ -427,7 +430,7 @@ export class ChatManager {
         const status = agent.isInitialized() ? '空闲' : '未连接';
         const lastActiveAt = data.lastActiveAt ?? agent.getStartTime();
         const idleFor = (this.now() - lastActiveAt) / 1000;
-        const idleLine = provider === 'codex'
+        const idleLine = getProviderCapabilities(provider).supportsIdleReclaim
           ? `  - Idle: ${formatDuration(idleFor)} / ${formatDuration(this.agentIdleTtlMs / 1000)}\n`
           : '';
 
@@ -590,8 +593,10 @@ export class ChatManager {
       case 'codex':
         return getCodexValidSessions(cwd, this.defaultCwd, limit);
       case 'claude':
-      default:
         return getClaudeValidSessions(cwd, this.defaultCwd, limit);
+      case 'gemini':
+      default:
+        return [];
     }
   }
 
@@ -601,8 +606,10 @@ export class ChatManager {
       case 'codex':
         return getCodexSessionList(cwd, this.defaultCwd);
       case 'claude':
-      default:
         return getClaudeSessionList(cwd, this.defaultCwd);
+      case 'gemini':
+      default:
+        return [];
     }
   }
 
@@ -661,7 +668,8 @@ export class ChatManager {
   private async applySessionDecision(chatId: string, text: string): Promise<SessionDecision> {
     const currentData = this.chats.get(chatId);
     const currentAgent = this.agents.get(chatId);
-    const hasKnownSession = !!currentData?.sessionId || !!currentAgent?.isAlive();
+    const hasKnownSession = !!currentAgent?.isAlive()
+      || (this.supportsSessionResume(chatId) && !!currentData?.sessionId);
     const previousAtMs = hasKnownSession
       ? currentData?.lastActiveAt ?? currentAgent?.getStartTime() ?? this.now()
       : undefined;
@@ -741,7 +749,11 @@ export class ChatManager {
   private scheduleIdleReclaim(chatId: string, agent: ChatAgent): void {
     this.cancelIdleTimer(chatId);
 
-    if (this.getChatProvider(chatId) !== 'codex' || this.agentIdleTtlMs <= 0 || !agent.isAlive()) {
+    if (
+      !getProviderCapabilities(this.getChatProvider(chatId)).supportsIdleReclaim
+      || this.agentIdleTtlMs <= 0
+      || !agent.isAlive()
+    ) {
       return;
     }
 

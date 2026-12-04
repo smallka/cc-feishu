@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync } from 'fs';
 
 import type { SessionTarget } from '../agent/session-history';
+import { AGENT_PROVIDERS, getProviderCapabilities } from '../agent/provider-capabilities';
 import type { ActivityEvent } from '../agent/types';
 import config, { type AgentProvider } from '../config';
 import messageService from '../services/message.service';
@@ -164,28 +165,44 @@ function buildResumeMenu(chatId: string): MenuContext | null {
   };
 }
 
+function getConfiguredProviderModel(provider: AgentProvider): string | null {
+  switch (provider) {
+    case 'claude':
+      return config.claude.model;
+    case 'codex':
+      return config.codex.model ?? null;
+    case 'gemini':
+      return config.gemini.model ?? null;
+  }
+}
+
 function buildAgentMenu(chatId: string): MenuContext {
   const currentProvider = chatManager.getProvider(chatId);
-  const currentLabel = currentProvider === 'claude'
-    ? `当前 agent: Claude（模型: ${config.claude.model}）`
-    : '当前 agent: Codex';
+  const currentCapabilities = getProviderCapabilities(currentProvider);
+  const currentModel = getConfiguredProviderModel(currentProvider);
+  const currentLabel = currentModel
+    ? `当前 agent: ${currentCapabilities.displayName}（模型: ${currentModel}）`
+    : `当前 agent: ${currentCapabilities.displayName}`;
 
   return {
     kind: 'agent',
     title: '选择 Agent',
     description: currentLabel,
-    items: [
-      {
-        index: 1,
-        label: `Claude${currentProvider === 'claude' ? '（当前）' : `（模型: ${config.claude.model}）`}`,
-        action: { type: 'switch_provider', provider: 'claude' },
-      },
-      {
-        index: 2,
-        label: `Codex${currentProvider === 'codex' ? '（当前）' : ''}`,
-        action: { type: 'switch_provider', provider: 'codex' },
-      },
-    ],
+    items: AGENT_PROVIDERS.map((provider, index) => {
+      const capabilities = getProviderCapabilities(provider);
+      const model = getConfiguredProviderModel(provider);
+      const suffix = provider === currentProvider
+        ? '（当前）'
+        : model
+          ? `（模型: ${model}）`
+          : '';
+
+      return {
+        index: index + 1,
+        label: `${capabilities.displayName}${suffix}`,
+        action: { type: 'switch_provider', provider },
+      };
+    }),
     expiresAt: Date.now(),
   };
 }
@@ -202,8 +219,9 @@ function formatProviderSwitchMessage(provider: AgentProvider, result: { changed:
       `工作目录: ${result.cwd}`,
     ];
 
-  if (provider === 'claude') {
-    lines.splice(1, 0, `模型: ${config.claude.model}`);
+  const model = getConfiguredProviderModel(provider);
+  if (model) {
+    lines.splice(1, 0, `模型: ${model}`);
   }
 
   if (!resumeSupported) {
