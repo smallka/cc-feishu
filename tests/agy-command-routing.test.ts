@@ -27,6 +27,10 @@ async function main(): Promise<void> {
   const chatId = 'oc_agy_router_test';
   const originalSendTextMessage = messageService.sendTextMessage.bind(messageService);
   const originalSendCardMessage = messageService.sendCardMessage.bind(messageService);
+  const originalGetAvailableModels = chatManager.getAvailableModels.bind(chatManager);
+  const originalGetRecentSessions = chatManager.getRecentSessions.bind(chatManager);
+  const originalGetSessionCount = chatManager.getSessionCount.bind(chatManager);
+  const originalGetRecentDirectories = chatManager.getRecentDirectories.bind(chatManager);
 
   try {
     const textMessages: string[] = [];
@@ -39,7 +43,32 @@ async function main(): Promise<void> {
       cardMessages.push(markdown);
     }) as typeof messageService.sendCardMessage;
 
-    // 1. /agent lists Claude, Codex, and AGY
+    const fakeModels = Array.from({ length: 12 }, (_, index) => ({
+      modelId: index === 11 ? 'claude-sonnet-5-5' : `gemini-4-model-${index + 1}`,
+      name: index === 11 ? 'Claude Sonnet 5.5' : `Gemini 4 Model ${index + 1}`,
+    }));
+    chatManager.getAvailableModels = (async () => fakeModels) as typeof chatManager.getAvailableModels;
+    chatManager.getRecentSessions = (async () => [
+      {
+        sessionId: 'agy-sess-100',
+        cwd: process.cwd(),
+        filePath: '',
+        firstMessage: 'recent agy session',
+        mtimeMs: Date.now() - 5_000,
+      },
+    ]) as typeof chatManager.getRecentSessions;
+    chatManager.getSessionCount = (async () => 1) as typeof chatManager.getSessionCount;
+    chatManager.getRecentDirectories = (async () => [
+      { cwd: process.cwd(), mtimeMs: Date.now() - 5_000 },
+    ]) as typeof chatManager.getRecentDirectories;
+
+    // 1. /model on codex is rejected cleanly
+    await handleMessageCommand(createTask(chatId, '/model'), {
+      getActiveTaskStatus: () => null,
+    });
+    assert.match(textMessages.at(-1) ?? '', /暂不支持 \/model/);
+
+    // 2. /agent lists Claude, Codex, and AGY
     const menuResult = await handleMessageCommand(createTask(chatId, '/agent'), {
       getActiveTaskStatus: () => null,
     });
@@ -49,47 +78,81 @@ async function main(): Promise<void> {
     assert.match(agentMenuCard, /\*\*2\.\*\* Codex/);
     assert.match(agentMenuCard, /\*\*3\.\*\* AGY（模型: gemini-4-neon-high）/);
 
-    // 2. Selecting "3" switches chat provider to agy and notes /resume is unsupported
+    // 3. Selecting "3" switches chat provider to agy (now supports /resume and /model)
     const switchResult = await handleMessageCommand(createTask(chatId, '3'), {
       getActiveTaskStatus: () => null,
     });
     assert.equal(switchResult.kind, 'command');
     assert.equal(chatManager.getProvider(chatId), 'agy');
-    assert.equal(chatManager.supportsSessionResume(chatId), false);
+    assert.equal(chatManager.supportsSessionResume(chatId), true);
+    assert.equal(chatManager.supportsModelSelection(chatId), true);
     const switchNotice = textMessages.at(-1) ?? '';
     assert.match(switchNotice, /已切换 agent: agy/);
     assert.match(switchNotice, /模型: gemini-4-neon-high/);
-    assert.match(switchNotice, /该 agent 暂不支持 \/resume。/);
+    assert.doesNotMatch(switchNotice, /暂不支持 \/resume/);
 
-    // 3. /help reflects /resume unsupported for agy
+    // 4. /help lists both /model and /resume for agy
     await handleMessageCommand(createTask(chatId, '/help'), {
       getActiveTaskStatus: () => null,
     });
-    assert.match(textMessages.at(-1) ?? '', /\/resume - 当前 agent 暂不支持/);
+    const helpText = textMessages.at(-1) ?? '';
+    assert.match(helpText, /\/model - 选择模型/);
+    assert.match(helpText, /\/resume - 列出可恢复的 sessions/);
 
-    // 4. /resume informs user cleanly
+    // 5. /resume opens session menu for agy
     await handleMessageCommand(createTask(chatId, '/resume'), {
       getActiveTaskStatus: () => null,
     });
-    assert.match(textMessages.at(-1) ?? '', /当前 provider: agy/);
-    assert.match(textMessages.at(-1) ?? '', /暂不支持 \/resume/);
+    assert.match(cardMessages.at(-1) ?? '', /恢复会话（最近 1 条）/);
+    assert.match(cardMessages.at(-1) ?? '', /recent agy session/);
 
-    // 5. /cd (no args) returns no directory records for agy instead of leaking Claude/Codex dirs
+    // 6. /cd opens recent directories menu for agy
     await handleMessageCommand(createTask(chatId, '/cd'), {
       getActiveTaskStatus: () => null,
     });
-    assert.match(textMessages.at(-1) ?? '', /暂无 session 目录记录/);
+    assert.match(cardMessages.at(-1) ?? '', /切换目录（最近 1 个）/);
 
-    // 6. /stat displays Provider: agy
+    // 7. /model lists all 12 models, invalid multi-digit shows range 1~12, selecting "12" switches model
+    await handleMessageCommand(createTask(chatId, '/model'), {
+      getActiveTaskStatus: () => null,
+    });
+    const modelMenuCard = cardMessages.at(-1) ?? '';
+    assert.match(modelMenuCard, /选择模型（共 12 个）/);
+    assert.match(modelMenuCard, /\*\*12\.\*\* Claude Sonnet 5\.5（`claude-sonnet-5-5`）/);
+
+    await handleMessageCommand(createTask(chatId, '99'), {
+      getActiveTaskStatus: () => null,
+    });
+    assert.equal(textMessages.at(-1), '无效编号，请回复 1~12 或 0。');
+
+    await handleMessageCommand(createTask(chatId, '12'), {
+      getActiveTaskStatus: () => null,
+    });
+    assert.equal(chatManager.getCurrentModel(chatId), 'claude-sonnet-5-5');
+    assert.match(textMessages.at(-1) ?? '', /已切换模型: claude-sonnet-5-5/);
+
+    // 8. Direct /model <modelId> command updates current model and shows in /stat
+    await handleMessageCommand(createTask(chatId, '/model gemini-4-carbon-high'), {
+      getActiveTaskStatus: () => null,
+    });
+    assert.equal(chatManager.getCurrentModel(chatId), 'gemini-4-carbon-high');
+    assert.match(textMessages.at(-1) ?? '', /已切换模型: gemini-4-carbon-high/);
+
     await handleMessageCommand(createTask(chatId, '/stat'), {
       getActiveTaskStatus: () => null,
     });
-    assert.match(textMessages.at(-1) ?? '', /Provider: agy/);
+    const statText = textMessages.at(-1) ?? '';
+    assert.match(statText, /Provider: agy/);
+    assert.match(statText, /模型: gemini-4-carbon-high/);
 
     console.log('agy-command-routing.test.ts passed');
   } finally {
     menuContext.clear(chatId);
     await chatManager.switchProvider(chatId, 'codex');
+    chatManager.getAvailableModels = originalGetAvailableModels as typeof chatManager.getAvailableModels;
+    chatManager.getRecentSessions = originalGetRecentSessions as typeof chatManager.getRecentSessions;
+    chatManager.getSessionCount = originalGetSessionCount as typeof chatManager.getSessionCount;
+    chatManager.getRecentDirectories = originalGetRecentDirectories as typeof chatManager.getRecentDirectories;
     messageService.sendTextMessage = originalSendTextMessage as typeof messageService.sendTextMessage;
     messageService.sendCardMessage = originalSendCardMessage as typeof messageService.sendCardMessage;
   }

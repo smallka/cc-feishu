@@ -28,6 +28,7 @@ interface Config {
   };
   agy: {
     model?: string;
+    systemInstructions: string | null;
   };
   app: {
     env: string;
@@ -44,7 +45,7 @@ export const MODEL_MAP: Record<string, string> = {
   sonnet: 'claude-sonnet-4-6',
 };
 
-const DEFAULT_CODEX_DEVELOPER_INSTRUCTIONS = [
+export const DEFAULT_FEISHU_AGENT_INSTRUCTIONS = [
   '用户通过飞书 Bot 交互，可能不在电脑前，也看不到本地终端或桌面 UI。',
   '回复时应把关键结果、文件位置、上传状态和需要用户决策的事项直接写在飞书消息里；不要依赖终端滚屏、交互式选择器、本地弹窗或“你自己去打开/复制保存”这类操作完成沟通。',
 ].join('\n');
@@ -138,13 +139,13 @@ function resolveStoragePath(rawValue: string | undefined, fallbackRelativePath: 
     : path.resolve(process.cwd(), normalized);
 }
 
-function resolveCodexDeveloperInstructions(): string | null {
-  if (process.env.CODEX_DEVELOPER_INSTRUCTIONS !== undefined) {
-    const configuredInstructions = process.env.CODEX_DEVELOPER_INSTRUCTIONS.trim();
+function resolveSystemInstructions(envVarName: string): string | null {
+  if (process.env[envVarName] !== undefined) {
+    const configuredInstructions = process.env[envVarName]!.trim();
     return configuredInstructions || null;
   }
 
-  return DEFAULT_CODEX_DEVELOPER_INSTRUCTIONS;
+  return DEFAULT_FEISHU_AGENT_INSTRUCTIONS;
 }
 
 const config: Config = {
@@ -172,10 +173,11 @@ const config: Config = {
   },
   codex: {
     model: process.env.CODEX_MODEL?.trim() || undefined,
-    developerInstructions: resolveCodexDeveloperInstructions(),
+    developerInstructions: resolveSystemInstructions('CODEX_DEVELOPER_INSTRUCTIONS'),
   },
   agy: {
     model: process.env.AGY_MODEL?.trim() || undefined,
+    systemInstructions: resolveSystemInstructions('AGY_SYSTEM_INSTRUCTIONS'),
   },
   app: {
     env: process.env.NODE_ENV || 'development',

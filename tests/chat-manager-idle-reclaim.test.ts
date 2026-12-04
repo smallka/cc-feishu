@@ -208,8 +208,10 @@ async function main(): Promise<void> {
   {
     const harness = createHarness('agy');
 
+    await harness.manager.switchModel('oc_agy_idle', 'gemini-4-neon-high');
     await harness.manager.sendMessage('oc_agy_idle', 'hello agy');
     assert.equal(harness.createdAgents.length, 1);
+    assert.equal(harness.capturedOptions[0].modelOverride, 'gemini-4-neon-high');
     assert.equal(harness.timers.length, 1, 'agy ACP agents should schedule idle reclaim');
     assert.match(harness.manager.getSessionInfo('oc_agy_idle'), /空闲回收:/);
 
@@ -222,7 +224,8 @@ async function main(): Promise<void> {
     await harness.manager.sendMessage('oc_agy_idle', '继续刚才的');
     assert.equal(harness.createdAgents.length, 2);
     assert.equal(harness.capturedOptions[1].provider, 'agy');
-    assert.equal(harness.capturedOptions[1].resumeSessionId, undefined);
+    assert.equal(harness.capturedOptions[1].resumeSessionId, 'fake-1-thread');
+    assert.equal(harness.capturedOptions[1].modelOverride, 'gemini-4-neon-high');
   }
 
   console.log('chat-manager-idle-reclaim.test.ts passed');

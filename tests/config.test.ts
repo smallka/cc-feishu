@@ -96,17 +96,28 @@ async function main(): Promise<void> {
       withEnv({
         AGENT_PROVIDER: 'agy',
         AGY_MODEL: ' gemini-4-neon-high ',
+        AGY_SYSTEM_INSTRUCTIONS: undefined,
       }, () => {
         const config = loadConfig();
         assert.equal(config.agent.provider, 'agy');
         assert.equal(config.agy.model, 'gemini-4-neon-high');
+        assert.match(config.agy.systemInstructions ?? '', /飞书 Bot/);
       });
 
       withEnv({
         AGY_MODEL: '   ',
+        AGY_SYSTEM_INSTRUCTIONS: ' custom agy instructions ',
       }, () => {
         const config = loadConfig();
         assert.equal(config.agy.model, undefined);
+        assert.equal(config.agy.systemInstructions, 'custom agy instructions');
+      });
+
+      withEnv({
+        AGY_SYSTEM_INSTRUCTIONS: '   ',
+      }, () => {
+        const config = loadConfig();
+        assert.equal(config.agy.systemInstructions, null);
       });
 
       process.chdir(sandboxRoot);

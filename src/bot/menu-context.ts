@@ -1,4 +1,4 @@
-﻿import type { AgentProvider } from '../config';
+import type { AgentProvider } from '../config';
 
 const MENU_TTL_MS = 60_000;
 
@@ -6,7 +6,8 @@ export type MenuAction =
   | { type: 'resume_session'; sessionId: string; cwd: string }
   | { type: 'create_cwd'; cwd: string }
   | { type: 'switch_cwd'; cwd: string }
-  | { type: 'switch_provider'; provider: AgentProvider };
+  | { type: 'switch_provider'; provider: AgentProvider }
+  | { type: 'switch_model'; modelId: string; modelName?: string };
 
 export interface MenuItem {
   index: number;
@@ -15,7 +16,7 @@ export interface MenuItem {
 }
 
 export interface MenuContext {
-  kind: 'resume' | 'agent' | 'cwd';
+  kind: 'resume' | 'agent' | 'cwd' | 'model';
   title: string;
   description?: string;
   items: MenuItem[];
@@ -27,6 +28,10 @@ export type MenuSelectionResult =
   | { kind: 'cancelled' }
   | { kind: 'expired' }
   | { kind: 'invalid'; validChoices: number[] };
+
+export function isMenuSelectionInput(input: string): boolean {
+  return /^\d+$/.test(input);
+}
 
 class MenuContextStore {
   private readonly contexts = new Map<string, MenuContext>();
@@ -69,7 +74,7 @@ class MenuContextStore {
       return { kind: 'expired' };
     }
 
-    if (!/^\d$/.test(input)) {
+    if (!isMenuSelectionInput(input)) {
       return null;
     }
 

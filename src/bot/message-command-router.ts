@@ -53,6 +53,11 @@ function getHelpText(chatId: string): string {
     '/debug - 查看调试信息',
   ];
 
+  if (chatManager.supportsModelSelection(chatId)) {
+    lines.push('/model - 选择模型（支持数字选择）');
+    lines.push('/model <modelId> - 切换到指定模型');
+  }
+
   if (chatManager.supportsSessionResume(chatId)) {
     lines.push('/resume - 列出可恢复的 sessions（支持数字选择）');
     lines.push('/resume <编号|session_id> - 恢复指定 session');
@@ -101,8 +106,8 @@ function formatDirectoryMenuLabel(directory: { cwd: string; mtimeMs: number }, c
   return `\`${directory.cwd}\`${currentSuffix}\n最近 session: ${age}前`;
 }
 
-function buildCwdMenu(chatId: string): MenuContext | null {
-  const directories = chatManager.getRecentDirectories(chatId, 9);
+async function buildCwdMenu(chatId: string): Promise<MenuContext | null> {
+  const directories = await chatManager.getRecentDirectories(chatId, 9);
   if (directories.length === 0) {
     return null;
   }
@@ -136,14 +141,14 @@ function buildCreateCwdMenu(input: string, target: string): Omit<MenuContext, 'e
   };
 }
 
-function buildResumeMenu(chatId: string): MenuContext | null {
-  const sessions = chatManager.getRecentSessions(chatId, 9);
+async function buildResumeMenu(chatId: string): Promise<MenuContext | null> {
+  const sessions = await chatManager.getRecentSessions(chatId, 9);
   if (sessions.length === 0) {
     return null;
   }
 
   const currentCwd = chatManager.getCurrentCwd(chatId);
-  const total = chatManager.getSessionCount(chatId);
+  const total = await chatManager.getSessionCount(chatId);
   const descriptionLines = [`工作目录: \`${currentCwd}\``];
   if (currentCwd === config.agent.workRoot) {
     descriptionLines.push('当前为默认目录，已显示所有目录最近会话。');
@@ -161,6 +166,41 @@ function buildResumeMenu(chatId: string): MenuContext | null {
       label: formatSessionMenuLabel(session, currentCwd),
       action: { type: 'resume_session', sessionId: session.sessionId, cwd: session.cwd },
     })),
+    expiresAt: Date.now(),
+  };
+}
+
+async function buildModelMenu(chatId: string): Promise<MenuContext | null> {
+  const models = await chatManager.getAvailableModels(chatId);
+  if (models.length === 0) {
+    return null;
+  }
+
+  const currentProvider = chatManager.getProvider(chatId);
+  const displayName = getProviderCapabilities(currentProvider).displayName;
+  const currentModel = chatManager.getCurrentModel(chatId);
+  const descriptionLines = [`当前 agent: ${displayName}`];
+  if (currentModel) {
+    descriptionLines.push(`当前模型: \`${currentModel}\``);
+  }
+  descriptionLines.push('也可直接使用 /model <modelId> 精确切换。');
+
+  return {
+    kind: 'model',
+    title: `选择模型（共 ${models.length} 个）`,
+    description: descriptionLines.join('\n'),
+    items: models.map((model, index) => {
+      const currentSuffix = model.modelId === currentModel ? '（当前）' : '';
+      const label = model.name && model.name !== model.modelId
+        ? `${model.name}${currentSuffix}（\`${model.modelId}\`）`
+        : `\`${model.modelId}\`${currentSuffix}`;
+
+      return {
+        index: index + 1,
+        label,
+        action: { type: 'switch_model', modelId: model.modelId, modelName: model.name },
+      };
+    }),
     expiresAt: Date.now(),
   };
 }
@@ -231,6 +271,19 @@ function formatProviderSwitchMessage(provider: AgentProvider, result: { changed:
   return lines.join('\n');
 }
 
+async function applyModelSwitch(chatId: string, modelId: string): Promise<void> {
+  try {
+    const result = await chatManager.switchModel(chatId, modelId);
+    const lines = [
+      result.changed ? `已切换模型: ${result.modelId}` : `当前已是模型: ${result.modelId}`,
+      result.appliedImmediately ? '已立即在当前会话生效。' : '将在下次发送消息创建会话时生效。',
+    ];
+    await messageService.sendTextMessage(chatId, lines.join('\n'));
+  } catch (error: any) {
+    await messageService.sendTextMessage(chatId, `切换模型失败: ${error?.message ?? String(error)}`);
+  }
+}
+
 async function executeMenuAction(chatId: string, action: MenuAction): Promise<void> {
   if (action.type === 'resume_session') {
     const result = await resumeSessionTarget(chatId, {
@@ -268,6 +321,11 @@ async function executeMenuAction(chatId: string, action: MenuAction): Promise<vo
     return;
   }
 
+  if (action.type === 'switch_model') {
+    await applyModelSwitch(chatId, action.modelId);
+    return;
+  }
+
   const result = await chatManager.switchProvider(chatId, action.provider);
   await messageService.sendTextMessage(
     chatId,
@@ -278,10 +336,17 @@ async function executeMenuAction(chatId: string, action: MenuAction): Promise<vo
 async function switchCwd(chatId: string, cwd: string): Promise<void> {
   await chatManager.switchCwd(chatId, cwd);
   if (chatManager.supportsSessionResume(chatId)) {
-    await messageService.sendCardMessage(chatId, chatManager.listSessions(chatId));
+    await messageService.sendCardMessage(chatId, await chatManager.listSessions(chatId));
   } else {
     await messageService.sendTextMessage(chatId, `已切换工作目录: ${cwd}`);
   }
+}
+
+function formatValidChoices(validChoices: number[]): string {
+  if (validChoices.length > 9) {
+    return `${validChoices[0]}~${validChoices[validChoices.length - 1]}`;
+  }
+  return validChoices.join('、');
 }
 
 async function handleMenuSelection(chatId: string, text: string): Promise<boolean> {
@@ -301,7 +366,7 @@ async function handleMenuSelection(chatId: string, text: string): Promise<boolea
       await messageService.sendTextMessage(chatId, '上一个菜单已过期，请重新输入命令。');
       return true;
     case 'invalid': {
-      const validChoices = resolved.validChoices.join('、');
+      const validChoices = formatValidChoices(resolved.validChoices);
       await messageService.sendTextMessage(chatId, `无效编号，请回复 ${validChoices} 或 0。`);
       return true;
     }
@@ -373,6 +438,61 @@ export async function handleMessageCommand(
     return { kind: 'command' };
   }
 
+  if (text === '/model') {
+    if (!chatManager.supportsModelSelection(chatId)) {
+      const provider = chatManager.getProvider(chatId);
+      await messageService.sendTextMessage(
+        chatId,
+        `当前 provider (${provider}) 暂不支持 /model 动态切换模型。`,
+      );
+      return { kind: 'command' };
+    }
+
+    if (invalidBinding) {
+      await messageService.sendTextMessage(chatId, getInvalidBindingText(invalidBinding.cwd));
+      return { kind: 'command' };
+    }
+
+    try {
+      const menu = await buildModelMenu(chatId);
+      if (!menu) {
+        await messageService.sendTextMessage(
+          chatId,
+          '暂无可选模型列表。\n你也可以直接使用 /model <modelId> 预设模型。',
+        );
+        return { kind: 'command' };
+      }
+
+      await sendMenu(chatId, menu);
+    } catch (error: any) {
+      await messageService.sendTextMessage(
+        chatId,
+        `获取可用模型列表失败: ${error?.message ?? String(error)}\n你也可以直接使用 /model <modelId> 预设模型。`,
+      );
+    }
+    return { kind: 'command' };
+  }
+
+  if (text.startsWith('/model ')) {
+    if (!chatManager.supportsModelSelection(chatId)) {
+      const provider = chatManager.getProvider(chatId);
+      await messageService.sendTextMessage(
+        chatId,
+        `当前 provider (${provider}) 暂不支持 /model 动态切换模型。`,
+      );
+      return { kind: 'command' };
+    }
+
+    const input = text.slice(7).trim();
+    if (!input) {
+      await messageService.sendTextMessage(chatId, '用法: /model 或 /model <modelId>');
+      return { kind: 'command' };
+    }
+
+    await applyModelSwitch(chatId, input);
+    return { kind: 'command' };
+  }
+
   if (text === '/debug') {
     const info = chatManager.getDebugInfo();
     await messageService.sendCardMessage(chatId, info);
@@ -380,7 +500,7 @@ export async function handleMessageCommand(
   }
 
   if (text === '/cd') {
-    const menu = buildCwdMenu(chatId);
+    const menu = await buildCwdMenu(chatId);
     if (!menu) {
       await messageService.sendTextMessage(chatId, '暂无 session 目录记录。\n用法: /cd <路径>\n使用 /cd . 切换到根目录');
       return { kind: 'command' };
@@ -422,13 +542,13 @@ export async function handleMessageCommand(
     }
 
     if (!chatManager.supportsSessionResume(chatId)) {
-      await messageService.sendTextMessage(chatId, chatManager.listSessions(chatId));
+      await messageService.sendTextMessage(chatId, await chatManager.listSessions(chatId));
       return { kind: 'command' };
     }
 
-    const menu = buildResumeMenu(chatId);
+    const menu = await buildResumeMenu(chatId);
     if (!menu) {
-      await messageService.sendCardMessage(chatId, chatManager.listSessions(chatId));
+      await messageService.sendCardMessage(chatId, await chatManager.listSessions(chatId));
       return { kind: 'command' };
     }
 
@@ -443,13 +563,13 @@ export async function handleMessageCommand(
     }
 
     if (!chatManager.supportsSessionResume(chatId)) {
-      await messageService.sendTextMessage(chatId, chatManager.listSessions(chatId));
+      await messageService.sendTextMessage(chatId, await chatManager.listSessions(chatId));
       return { kind: 'command' };
     }
 
     const input = text.slice(8).trim();
     if (!input) {
-      await messageService.sendCardMessage(chatId, chatManager.listSessions(chatId));
+      await messageService.sendCardMessage(chatId, await chatManager.listSessions(chatId));
       return { kind: 'command' };
     }
 
@@ -460,9 +580,9 @@ export async function handleMessageCommand(
         return { kind: 'command' };
       }
 
-      const target = chatManager.resolveResumeTarget(chatId, index);
+      const target = await chatManager.resolveResumeTarget(chatId, index);
       if (!target) {
-        const total = chatManager.getSessionCount(chatId);
+        const total = await chatManager.getSessionCount(chatId);
         await messageService.sendTextMessage(
           chatId,
           `编号超出范围（共 ${total} 个 session）。\n使用 /resume 查看可用的 sessions。`,
@@ -475,7 +595,7 @@ export async function handleMessageCommand(
       return { kind: 'command' };
     }
 
-    const target = chatManager.resolveResumeTargetBySessionId(chatId, input);
+    const target = await chatManager.resolveResumeTargetBySessionId(chatId, input);
     if (!target) {
       await messageService.sendTextMessage(chatId, `会话不存在: ${input}\n使用 /resume 查看可用的 sessions`);
       return { kind: 'command' };

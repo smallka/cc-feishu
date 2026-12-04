@@ -1,4 +1,11 @@
-import type { ChatAgent, OnErrorCallback, OnResponseCallback, SendMessageOptions } from '../agent/types';
+import type { SessionSummary } from '../agent/session-history';
+import type {
+  AgentModelOption,
+  ChatAgent,
+  OnErrorCallback,
+  OnResponseCallback,
+  SendMessageOptions,
+} from '../agent/types';
 import config from '../config';
 import logger from '../utils/logger';
 import { resolveAgyLaunchConfig } from './launch';
@@ -7,6 +14,7 @@ import {
   AgyConcurrentTurnError,
   AgyTurnAbortedError,
 } from './session';
+import { resolveAgySystemInstructions } from './system-instructions';
 
 let agentCounter = 0;
 
@@ -21,27 +29,30 @@ export class AgyAgent implements ChatAgent {
   private onResponseCallback: OnResponseCallback | null = null;
   private onErrorCallback: OnErrorCallback | null = null;
 
-  constructor(chatId: string, cwd: string, resumeSessionId?: string) {
+  constructor(chatId: string, cwd: string, resumeSessionId?: string, modelOverride?: string) {
     this.agentId = `agy${++agentCounter}`;
     this.chatId = chatId;
     this.cwd = cwd;
     this.startTime = Date.now();
 
+    const effectiveModel = modelOverride?.trim() || config.agy.model;
     const launchConfig = resolveAgyLaunchConfig();
     this.session = new AgyAcpSession({
       workingDirectory: cwd,
-      model: config.agy.model,
+      model: effectiveModel,
+      resumeSessionId,
       commandOverride: launchConfig.executablePath,
+      systemInstructionsProvider: () => resolveAgySystemInstructions(this.chatId),
     });
 
     logger.info('[AgyAgent] Creating agent', {
       chatId,
       agentId: this.agentId,
       cwd,
-      model: config.agy.model,
+      model: effectiveModel,
       executablePath: launchConfig.executablePath,
       requestedResumeSessionId: resumeSessionId,
-      resumeSupported: false,
+      resumeSupported: true,
     });
   }
 
@@ -59,11 +70,13 @@ export class AgyAgent implements ChatAgent {
       agentId: this.agentId,
       messageLength: text.length,
       messageText: text,
+      imageCount: options?.imagePaths?.length ?? 0,
     });
 
     try {
       const result = await this.session.sendMessage(text, {
         onActivity: options?.onActivity,
+        imagePaths: options?.imagePaths,
       });
       this.initialized = true;
       logger.info('[AgyAgent] Received response', {
@@ -100,6 +113,38 @@ export class AgyAgent implements ChatAgent {
       await this.destroy(error as Error);
       throw error;
     }
+  }
+
+  async listSessions(cwd?: string): Promise<SessionSummary[]> {
+    if (this.destroyed) {
+      return [];
+    }
+
+    const sessions = await this.session.listSessions(cwd);
+    this.initialized = true;
+    return sessions;
+  }
+
+  async getAvailableModels(): Promise<AgentModelOption[]> {
+    if (this.destroyed) {
+      return [];
+    }
+
+    const models = await this.session.getAvailableModels();
+    this.initialized = true;
+    return models;
+  }
+
+  getCurrentModel(): string | undefined {
+    return this.session.getCurrentModelId();
+  }
+
+  async setModel(modelId: string): Promise<void> {
+    if (this.destroyed) {
+      throw new Error('Cannot change model on a destroyed AGY agent.');
+    }
+
+    await this.session.setModel(modelId);
   }
 
   interrupt(): boolean {

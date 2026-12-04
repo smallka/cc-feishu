@@ -177,6 +177,7 @@ pm2 stop cc-feishu-ts
 | `CODEX_DEVELOPER_INSTRUCTIONS` | Codex 新会话基础 developer instructions；设为空白可禁用默认飞书 Bot 上下文 | 内置飞书 Bot 上下文 |
 | `AGY_MODEL` | 飞书机器人新建 AGY（`agy`）会话时指定的模型 ID（可通过 `agy models` 查看） | 沿用 `agy` 默认值 |
 | `AGY_CMD` | 显式指定 Antigravity CLI（`agy`）可执行文件路径 | `agy` |
+| `AGY_SYSTEM_INSTRUCTIONS` | AGY 新会话与恢复会话追加的飞书系统指令；设为空白可禁用默认飞书 Bot 上下文 | 内置飞书 Bot 上下文 |
 | `SINGLE_INSTANCE_PORT` | 本地启动锁端口 | `8652` |
 | `NODE_ENV` | 运行环境 | `development` |
 | `LOG_LEVEL` | 日志级别 | `info` |

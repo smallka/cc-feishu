@@ -50,9 +50,25 @@ export interface AcpInitializeResult {
   };
 }
 
+export interface AcpSessionMeta {
+  antigravity?: {
+    systemPrompt?: {
+      append?: string;
+    };
+  };
+}
+
 export interface AcpNewSessionParams {
   cwd: string;
   mcpServers: unknown[];
+  _meta?: AcpSessionMeta;
+}
+
+export interface AcpResumeSessionParams {
+  sessionId: string;
+  cwd: string;
+  mcpServers: unknown[];
+  _meta?: AcpSessionMeta;
 }
 
 export interface AcpAuthenticateParams {
@@ -64,14 +80,36 @@ export interface AcpSetModelParams {
   modelId: string;
 }
 
+export interface AcpModelInfo {
+  modelId: string;
+  name?: string;
+  description?: string;
+}
+
 export interface AcpNewSessionResult {
   sessionId?: string;
   modes?: {
     currentModeId?: string;
   };
   models?: {
+    availableModels?: AcpModelInfo[];
     currentModelId?: string;
   };
+}
+
+export interface AcpSessionListParams {
+  cwd?: string;
+}
+
+export interface AcpSessionListItem {
+  sessionId?: string;
+  cwd?: string;
+  title?: string;
+  updatedAt?: string;
+}
+
+export interface AcpSessionListResult {
+  sessions?: AcpSessionListItem[];
 }
 
 export interface AcpTextContentBlock {
@@ -79,7 +117,13 @@ export interface AcpTextContentBlock {
   text: string;
 }
 
-export type AcpPromptBlock = AcpTextContentBlock;
+export interface AcpImageContentBlock {
+  type: 'image';
+  data: string;
+  mimeType: string;
+}
+
+export type AcpPromptBlock = AcpTextContentBlock | AcpImageContentBlock;
 
 export interface AcpPromptParams {
   sessionId: string;

@@ -89,7 +89,7 @@ async function main(): Promise<void> {
     assert.ok(unsupportedImageTask);
     assert.equal(await materializeQueuedTask(unsupportedImageTask), null);
     assert.equal(imageDownloadCount, 0);
-    assert.equal(sentTexts.at(-1), '当前仅 Codex 支持图片消息，请先使用 /agent 切换到 Codex。');
+    assert.equal(sentTexts.at(-1), '当前仅 Codex / AGY 支持图片消息，请先使用 /agent 切换到 Codex / AGY。');
 
     const unsupportedFileTask = parseMessageTask(
       createEvent('om_media_file_unsupported', 'oc_media_claude', 'file', JSON.stringify({ file_key: 'file_ok' })),
@@ -97,22 +97,35 @@ async function main(): Promise<void> {
     assert.ok(unsupportedFileTask);
     assert.equal(await materializeQueuedTask(unsupportedFileTask), null);
     assert.equal(fileDownloadCount, 0);
-    assert.equal(sentTexts.at(-1), '当前仅 Codex 支持文件消息，请先使用 /agent 切换到 Codex。');
+    assert.equal(sentTexts.at(-1), '当前仅 Codex / AGY 支持文件消息，请先使用 /agent 切换到 Codex / AGY。');
 
-    const unsupportedAgyImageTask = parseMessageTask(
-      createEvent('om_media_agy_img_unsupported', 'oc_media_agy', 'image', JSON.stringify({ image_key: 'img_ok' })),
+    const agyImageTask = parseMessageTask(
+      createEvent('om_media_agy_img_ok', 'oc_media_agy', 'image', JSON.stringify({ image_key: 'img_ok' })),
     );
-    assert.ok(unsupportedAgyImageTask);
-    assert.equal(await materializeQueuedTask(unsupportedAgyImageTask), null);
-    assert.equal(imageDownloadCount, 0);
-    assert.equal(sentTexts.at(-1), '当前仅 Codex 支持图片消息，请先使用 /agent 切换到 Codex。');
+    assert.ok(agyImageTask);
+    const materializedAgyImage = await materializeQueuedTask(agyImageTask);
+    assert.equal(imageDownloadCount, 1);
+    assert.deepEqual(materializedAgyImage?.imagePaths, ['C:\\work\\cc-feishu\\tmp\\image.png']);
+
+    const agyFileTask = parseMessageTask(
+      createEvent(
+        'om_media_agy_file_ok',
+        'oc_media_agy',
+        'file',
+        JSON.stringify({ file_key: 'file_ok', file_name: 'spec.md' }),
+      ),
+    );
+    assert.ok(agyFileTask);
+    const materializedAgyFile = await materializeQueuedTask(agyFileTask);
+    assert.equal(fileDownloadCount, 1);
+    assert.match(materializedAgyFile?.text ?? '', /spec\.md/);
 
     const imageFailureTask = parseMessageTask(
       createEvent('om_media_img_fail', 'oc_media_codex', 'image', JSON.stringify({ image_key: 'img_fail' })),
     );
     assert.ok(imageFailureTask);
     assert.equal(await materializeQueuedTask(imageFailureTask), null);
-    assert.equal(imageDownloadCount, 1);
+    assert.equal(imageDownloadCount, 2);
     assert.equal(sentTexts.at(-1), '图片下载失败，请稍后重试。');
 
     const fileFailureTask = parseMessageTask(
@@ -125,7 +138,7 @@ async function main(): Promise<void> {
     );
     assert.ok(fileFailureTask);
     assert.equal(await materializeQueuedTask(fileFailureTask), null);
-    assert.equal(fileDownloadCount, 1);
+    assert.equal(fileDownloadCount, 2);
     assert.equal(sentTexts.at(-1), '文件下载失败，请稍后重试。');
 
     const fileSuccessTask = parseMessageTask(
@@ -138,7 +151,7 @@ async function main(): Promise<void> {
     );
     assert.ok(fileSuccessTask);
     const materializedFileTask = await materializeQueuedTask(fileSuccessTask);
-    assert.equal(fileDownloadCount, 2);
+    assert.equal(fileDownloadCount, 3);
     assert.equal(materializedFileTask?.messageType, 'file');
     assert.equal(
       materializedFileTask?.text,
@@ -154,7 +167,7 @@ async function main(): Promise<void> {
     );
     assert.ok(imageSuccessTask);
     const materializedImageTask = await materializeQueuedTask(imageSuccessTask);
-    assert.equal(imageDownloadCount, 2);
+    assert.equal(imageDownloadCount, 3);
     assert.deepEqual(materializedImageTask?.imagePaths, ['C:\\work\\cc-feishu\\tmp\\image.png']);
     assert.equal(materializedImageTask?.text, '用户发送了一张图片，请结合图片内容继续处理当前请求。');
 

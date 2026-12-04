@@ -1,3 +1,5 @@
+import type { SessionSummary } from './session-history';
+
 export type OnResponseCallback = (text: string) => void;
 export type OnErrorCallback = (error: Error) => void;
 export type ActivityPhase =
@@ -26,6 +28,12 @@ export interface SendMessageOptions {
   imagePaths?: string[];
 }
 
+export interface AgentModelOption {
+  modelId: string;
+  name: string;
+  description?: string;
+}
+
 export interface ChatAgent {
   sendMessage(text: string, options?: SendMessageOptions): Promise<void>;
   interrupt(): boolean;
@@ -36,6 +44,10 @@ export interface ChatAgent {
   isInitialized(): boolean;
   isAlive(): boolean;
   isRunning?(): boolean;
+  listSessions?(cwd?: string): Promise<SessionSummary[]>;
+  getAvailableModels?(): Promise<AgentModelOption[]>;
+  getCurrentModel?(): string | undefined;
+  setModel?(modelId: string): Promise<void>;
   onResponse(callback: OnResponseCallback): void;
   onError(callback: OnErrorCallback): void;
   getStartTime(): number;

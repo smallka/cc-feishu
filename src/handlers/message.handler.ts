@@ -1,4 +1,4 @@
-﻿import { existsSync } from 'fs';
+import { existsSync } from 'fs';
 import { mkdirSync } from 'fs';
 
 import logger from '../utils/logger';
@@ -6,7 +6,7 @@ import { chatManager } from '../bot/chat-manager';
 import { resolveChatAccess } from '../bot/chat-access';
 import { chatBindingStore } from '../bot/chat-binding-store';
 import { deriveChatDirectoryName } from '../bot/directory-name';
-import menuContext from '../bot/menu-context';
+import menuContext, { isMenuSelectionInput } from '../bot/menu-context';
 import {
   getInvalidBindingText,
   getInvalidStoredBinding,
@@ -191,7 +191,7 @@ async function prepareMessageTask(data: MessageEvent): Promise<void> {
 
   let binding = chatBindingStore.get(chatId);
   let bindingValid = !binding || isDirectoryAvailable(binding.cwd);
-  const hasActiveMenuSelection = /^\d$/.test(parsedTask.text) && menuContext.get(chatId) !== null;
+  const hasActiveMenuSelection = isMenuSelectionInput(parsedTask.text) && menuContext.get(chatId) !== null;
 
   let access = resolveChatAccess({
     text: parsedTask.text,
@@ -311,7 +311,7 @@ async function handleImmediateStatus(task: ParsedMessageTask): Promise<void> {
 async function handleControlMessage(task: ParsedMessageTask): Promise<boolean> {
   const { text } = task;
   const chatId = task.data.message.chat_id;
-  const hasActiveMenuSelection = /^\d$/.test(text) && menuContext.get(chatId) !== null;
+  const hasActiveMenuSelection = isMenuSelectionInput(text) && menuContext.get(chatId) !== null;
 
   if (text === '/stop') {
     await handleImmediateStop(chatId);

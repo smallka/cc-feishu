@@ -6,6 +6,7 @@ export interface ProviderCapabilities {
   supportsIdleReclaim: boolean;
   supportsImage: boolean;
   supportsFile: boolean;
+  supportsModelSelection: boolean;
 }
 
 export const AGENT_PROVIDERS: readonly AgentProvider[] = ['claude', 'codex', 'agy'];
@@ -17,6 +18,7 @@ const PROVIDER_CAPABILITIES: Record<AgentProvider, ProviderCapabilities> = {
     supportsIdleReclaim: false,
     supportsImage: false,
     supportsFile: false,
+    supportsModelSelection: false,
   },
   codex: {
     displayName: 'Codex',
@@ -24,13 +26,15 @@ const PROVIDER_CAPABILITIES: Record<AgentProvider, ProviderCapabilities> = {
     supportsIdleReclaim: true,
     supportsImage: true,
     supportsFile: true,
+    supportsModelSelection: false,
   },
   agy: {
     displayName: 'AGY',
-    supportsSessionResume: false,
+    supportsSessionResume: true,
     supportsIdleReclaim: true,
-    supportsImage: false,
-    supportsFile: false,
+    supportsImage: true,
+    supportsFile: true,
+    supportsModelSelection: true,
   },
 };
 

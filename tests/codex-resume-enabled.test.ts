@@ -94,10 +94,10 @@ async function main(): Promise<void> {
         agentFactory: () => createFakeAgent() as any,
       });
 
-      const sessions = manager.getRecentSessions('oc_codex');
+      const sessions = await manager.getRecentSessions('oc_codex');
       assert.equal(manager.supportsSessionResume('oc_codex'), true);
-      assert.match(manager.listSessions('oc_codex'), /Sessions/);
-      assert.equal(manager.getSessionCount('oc_codex'), 1);
+      assert.match(await manager.listSessions('oc_codex'), /Sessions/);
+      assert.equal(await manager.getSessionCount('oc_codex'), 1);
       assert.equal(sessions.length, 1);
       assert.equal(sessions[0].sessionId, 'codex-resume-id');
       assert.equal(sessions[0].cwd, 'C:\\work\\repo-alpha');

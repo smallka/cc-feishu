@@ -13,10 +13,17 @@ const {
 } = require('../src/agy/session') as typeof import('../src/agy/session');
 const { resolveAgyLaunchConfig } = require('../src/agy/launch') as typeof import('../src/agy/launch');
 
+const TINY_PNG_BUFFER = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=',
+  'base64',
+);
+
 interface RecordedRequest {
   url: string;
   contentsCount: number;
   lastUserText: string | null;
+  hasSystemMarker: boolean;
+  hasInlineImage: boolean;
 }
 
 function sseEvent(payload: unknown): string {
@@ -56,6 +63,19 @@ function extractLastUserText(body: unknown): string | null {
     const item = contents[i] as { role?: string; parts?: Array<{ text?: string }> };
     if (item?.role === 'user' && Array.isArray(item.parts)) {
       const texts = item.parts.map((part) => part?.text).filter((text): text is string => Boolean(text));
+      const joined = texts.join('\n');
+      if (joined.includes('<USER_REQUEST>') || texts.length > 0) {
+        if (joined.includes('<USER_REQUEST>')) {
+          return joined;
+        }
+      }
+    }
+  }
+
+  for (let i = contents.length - 1; i >= 0; i -= 1) {
+    const item = contents[i] as { role?: string; parts?: Array<{ text?: string }> };
+    if (item?.role === 'user' && Array.isArray(item.parts)) {
+      const texts = item.parts.map((part) => part?.text).filter((text): text is string => Boolean(text));
       if (texts.length > 0) {
         return texts.join('\n');
       }
@@ -83,10 +103,13 @@ async function startMockGateway() {
 
       const lastUserText = extractLastUserText(parsedBody);
       const contents = (parsedBody as { contents?: unknown } | null)?.contents;
+      const systemInstruction = JSON.stringify((parsedBody as { systemInstruction?: unknown } | null)?.systemInstruction ?? '');
       recordedRequests.push({
         url: req.url ?? '',
         contentsCount: Array.isArray(contents) ? contents.length : 0,
         lastUserText,
+        hasSystemMarker: systemInstruction.includes('FEISHU_SMOKE_SYS_MARKER'),
+        hasInlineImage: rawBody.includes('"inlineData"') && rawBody.includes('image/png'),
       });
 
       if ((req.url ?? '').includes('streamGenerateContent')) {
@@ -122,6 +145,12 @@ async function startMockGateway() {
           return;
         }
 
+        if (lastUserText?.includes('SMOKE_POST_RESUME')) {
+          res.write(sseEvent(makeCandidateChunk('SMOKE_POST_RESUME_OK', 'STOP')));
+          res.end();
+          return;
+        }
+
         res.write(sseEvent(makeCandidateChunk('SMOKE_POST_CANCEL_OK', 'STOP')));
         res.end();
         return;
@@ -152,24 +181,33 @@ async function main(): Promise<void> {
   const gateway = await startMockGateway();
   const workingDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-feishu-agy-smoke-'));
   const isolatedHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-feishu-agy-home-'));
-  const launchConfig = resolveAgyLaunchConfig();
+  const imagePath = path.join(workingDirectory, 'probe.png');
+  fs.writeFileSync(imagePath, TINY_PNG_BUFFER);
 
-  const session = new AgyAcpSession({
+  const launchConfig = resolveAgyLaunchConfig();
+  const smokeEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    HOME: isolatedHome,
+    GEMINI_API_KEY: 'smoke-dummy-key',
+    GOOGLE_GEMINI_BASE_URL: gateway.baseUrl,
+  };
+
+  const session1 = new AgyAcpSession({
     workingDirectory,
     model: 'gemini-4-hydrogen-medium',
     commandOverride: launchConfig.executablePath,
     authMethodId: 'gemini-api-key',
-    env: {
-      ...process.env,
-      HOME: isolatedHome,
-      GEMINI_API_KEY: 'smoke-dummy-key',
-      GOOGLE_GEMINI_BASE_URL: gateway.baseUrl,
-    },
+    systemInstructions: 'FEISHU_SMOKE_SYS_MARKER: User is interacting via Feishu Bot.',
+    env: smokeEnv,
   });
 
+  let session2: InstanceType<typeof AgyAcpSession> | null = null;
+
   try {
+    // 1. Turn 1 with image + systemPrompt.append
     const turn1Activities: string[] = [];
-    const turn1 = await session.sendMessage('SMOKE_TURN_1', {
+    const turn1 = await session1.sendMessage('SMOKE_TURN_1', {
+      imagePaths: [imagePath],
       onActivity: (event) => {
         if (event) {
           turn1Activities.push(`${event.phase}:${event.reason}`);
@@ -180,18 +218,32 @@ async function main(): Promise<void> {
     assert.equal(turn1.stopReason, 'end_turn');
     assert.equal(turn1.text, 'SMOKE_TURN_1_OK');
     assert.ok(turn1Activities.length >= 3, `expected activity events, got ${turn1Activities.length}`);
+    assert.ok(
+      gateway.recordedRequests.some((req) => req.hasSystemMarker && req.hasInlineImage),
+      'expected upstream request to include appended system instructions and inline image',
+    );
 
-    const turn2 = await session.sendMessage('SMOKE_TURN_2');
+    // 2. Dynamic model catalog & runtime session/set_model
+    const models = await session1.getAvailableModels();
+    assert.ok(models.length > 0, 'expected non-empty availableModels');
+    const targetModel = models.find((m) => m.modelId !== 'gemini-4-hydrogen-medium')?.modelId;
+    assert.ok(targetModel, 'expected an alternate modelId to switch to');
+    await session1.setModel(targetModel);
+    assert.equal(session1.getCurrentModelId(), targetModel);
+
+    // 3. Multi-turn context preservation
+    const turn2 = await session1.sendMessage('SMOKE_TURN_2');
     assert.equal(turn2.sessionId, turn1.sessionId);
     assert.equal(turn2.text, 'SMOKE_TURN_2_OK');
     const turn2Req = gateway.recordedRequests.find((req) => req.lastUserText?.includes('SMOKE_TURN_2'));
     assert.ok(turn2Req && turn2Req.contentsCount >= 3, 'expected multi-turn history on turn 2');
 
+    // 4. session/cancel interrupt + post-cancel reuse
     let cancelSent = false;
-    const cancelTurnPromise = session.sendMessage('SMOKE_CANCEL', {
+    const cancelTurnPromise = session1.sendMessage('SMOKE_CANCEL', {
       onActivity: (event) => {
         if (!cancelSent && event?.phase === 'turn_running' && event.reason === 'agent_message_chunk') {
-          cancelSent = session.interrupt();
+          cancelSent = session1.interrupt();
         }
       },
     });
@@ -200,14 +252,45 @@ async function main(): Promise<void> {
       (error: unknown) => error instanceof AgyTurnAbortedError,
     );
     assert.equal(cancelSent, true, 'expected interrupt() to return true');
-    assert.equal(session.isAlive(), true, 'expected session to remain alive after cancel');
+    assert.equal(session1.isAlive(), true, 'expected session to remain alive after cancel');
 
-    const turn4 = await session.sendMessage('SMOKE_TURN_4');
+    const turn4 = await session1.sendMessage('SMOKE_TURN_4');
     assert.equal(turn4.text, 'SMOKE_POST_CANCEL_OK');
 
-    console.log(`agy-acp-smoke.ts passed via ${launchConfig.executablePath} (sessionId=${turn1.sessionId})`);
+    // 5. ACP session/list returns persisted session with cwd
+    const listedSessions = await session1.listSessions(workingDirectory);
+    assert.ok(
+      listedSessions.some((item) => item.sessionId === turn1.sessionId && item.cwd === workingDirectory),
+      'expected session/list to return created session',
+    );
+
+    await session1.close();
+
+    // 6. Cross-process session/resume in a fresh agy acp process
+    const reqCountBeforeResume = gateway.recordedRequests.length;
+    session2 = new AgyAcpSession({
+      workingDirectory,
+      resumeSessionId: turn1.sessionId,
+      commandOverride: launchConfig.executablePath,
+      authMethodId: 'gemini-api-key',
+      systemInstructions: 'FEISHU_SMOKE_SYS_MARKER: Resumed Feishu session.',
+      env: smokeEnv,
+    });
+
+    const resumedTurn = await session2.sendMessage('SMOKE_POST_RESUME');
+    assert.equal(resumedTurn.sessionId, turn1.sessionId, 'expected resumed sessionId to match');
+    assert.equal(resumedTurn.text, 'SMOKE_POST_RESUME_OK');
+    const resumedReq = gateway.recordedRequests
+      .slice(reqCountBeforeResume)
+      .find((req) => req.hasSystemMarker && req.contentsCount >= 4);
+    assert.ok(resumedReq, 'expected cross-process resumed turn to include prior history and appended system instructions');
+
+    console.log(`agy-acp-smoke.ts passed via ${launchConfig.executablePath} (sessionId=${turn1.sessionId}, models=${models.length})`);
   } finally {
-    await session.close();
+    await session1.close();
+    if (session2) {
+      await session2.close();
+    }
     await gateway.close();
     fs.rmSync(workingDirectory, { recursive: true, force: true });
     fs.rmSync(isolatedHome, { recursive: true, force: true });

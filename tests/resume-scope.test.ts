@@ -95,12 +95,12 @@ async function main(): Promise<void> {
       defaultProvider: 'codex',
     });
 
-    assert.deepEqual(manager.resolveResumeTargetBySessionId('oc_bound', 'session-current'), {
+    assert.deepEqual(await manager.resolveResumeTargetBySessionId('oc_bound', 'session-current'), {
       sessionId: 'session-current',
       cwd: currentCwd,
     });
     assert.equal(
-      manager.resolveResumeTargetBySessionId('oc_bound', 'session-other'),
+      await manager.resolveResumeTargetBySessionId('oc_bound', 'session-other'),
       null,
       'resume by session_id should stay within the chat cwd scope',
     );

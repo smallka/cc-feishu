@@ -1,24 +1,44 @@
-import type { ActivityEvent, OnActivityCallback } from '../agent/types';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import path from 'node:path';
+import type { SessionSummary } from '../agent/session-history';
+import type { ActivityEvent, AgentModelOption, OnActivityCallback } from '../agent/types';
 import logger from '../utils/logger';
 import { AgyAcpProcess, AgyAcpProcessExit } from './acp-process';
 import { AgyAcpRpcClient } from './acp-rpc';
 import {
   AcpInitializeResult,
+  AcpModelInfo,
   AcpNewSessionResult,
+  AcpPromptBlock,
   AcpPromptResult,
+  AcpSessionListResult,
+  AcpSessionMeta,
   AcpSessionUpdateParams,
   AcpSessionUpdatePayload,
 } from './acp-types';
 import { AgyAcpSpawnTarget, resolveAgyAcpSpawnTarget } from './launch';
+import { mapAcpSessionListToSummaries } from './session-history';
 
 const STARTUP_RPC_TIMEOUT_MS = 30_000;
 const ACP_PROTOCOL_VERSION = 1;
+const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
+
+const IMAGE_EXTENSION_MIME_MAP: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+};
 
 export interface AgyAcpSessionOptions {
   workingDirectory: string;
   model?: string;
+  resumeSessionId?: string;
   commandOverride?: string;
   authMethodId?: string;
+  systemInstructions?: string | null;
+  systemInstructionsProvider?: () => Promise<string | null>;
   env?: NodeJS.ProcessEnv;
   spawnTarget?: AgyAcpSpawnTarget;
   startupTimeoutMs?: number;
@@ -32,6 +52,7 @@ export interface AgySendMessageResult {
 
 export interface AgySendMessageOptions {
   onActivity?: OnActivityCallback;
+  imagePaths?: string[];
 }
 
 export class AgyConcurrentTurnError extends Error {
@@ -60,13 +81,18 @@ interface ActiveTurn {
 
 export class AgyAcpSession {
   private readonly workingDirectory: string;
-  private readonly model?: string;
+  private readonly resumeSessionId?: string;
   private readonly commandOverride?: string;
   private readonly authMethodId?: string;
+  private readonly systemInstructions: string | null;
+  private readonly systemInstructionsProvider?: () => Promise<string | null>;
   private readonly env?: NodeJS.ProcessEnv;
   private readonly explicitSpawnTarget?: AgyAcpSpawnTarget;
   private readonly startupTimeoutMs: number;
 
+  private model?: string;
+  private currentModelId?: string;
+  private availableModels: AgentModelOption[] = [];
   private acpProcess: AgyAcpProcess | null = null;
   private rpcClient: AgyAcpRpcClient | null = null;
   private unsubscribeLines: (() => void) | null = null;
@@ -81,11 +107,18 @@ export class AgyAcpSession {
   constructor(options: AgyAcpSessionOptions) {
     this.workingDirectory = options.workingDirectory;
     this.model = normalizeOptionalString(options.model) ?? undefined;
+    this.resumeSessionId = normalizeOptionalString(options.resumeSessionId) ?? undefined;
     this.commandOverride = options.commandOverride;
     this.authMethodId = normalizeOptionalString(options.authMethodId) ?? undefined;
+    this.systemInstructions = normalizeOptionalString(options.systemInstructions);
+    this.systemInstructionsProvider = options.systemInstructionsProvider;
     this.env = options.env;
     this.explicitSpawnTarget = options.spawnTarget;
     this.startupTimeoutMs = options.startupTimeoutMs ?? STARTUP_RPC_TIMEOUT_MS;
+  }
+
+  async ensureReady(): Promise<void> {
+    await this.ensureStarted();
   }
 
   async sendMessage(
@@ -111,8 +144,9 @@ export class AgyAcpSession {
     logger.info('[AgyAcpSession] Sending message via ACP', {
       workingDirectory: this.workingDirectory,
       sessionId: this.sessionId,
-      model: this.model,
+      model: this.currentModelId ?? this.model,
       messageLength: text.length,
+      imageCount: options?.imagePaths?.length ?? 0,
     });
 
     const runPromise = this.runTurn(text, options);
@@ -125,6 +159,57 @@ export class AgyAcpSession {
         this.inFlightPromise = null;
       }
     }
+  }
+
+  async listSessions(cwd?: string): Promise<SessionSummary[]> {
+    await this.ensureStarted();
+    if (!this.rpcClient) {
+      throw new Error('AGY ACP session is not ready.');
+    }
+
+    const result = await this.rpcClient.request<AcpSessionListResult>(
+      'session/list',
+      cwd ? { cwd } : {},
+      this.startupTimeoutMs,
+    );
+    return mapAcpSessionListToSummaries(result?.sessions);
+  }
+
+  async getAvailableModels(): Promise<AgentModelOption[]> {
+    await this.ensureStarted();
+    return [...this.availableModels];
+  }
+
+  getCurrentModelId(): string | undefined {
+    return this.currentModelId ?? this.model;
+  }
+
+  async setModel(modelId: string): Promise<void> {
+    const normalized = normalizeOptionalString(modelId);
+    if (!normalized) {
+      throw new Error('Model ID cannot be empty.');
+    }
+
+    if (this.state === 'closing' || this.state === 'closed' || this.state === 'broken') {
+      throw new Error(`Cannot change model from state "${this.state}".`);
+    }
+
+    if (this.rpcClient && this.sessionId) {
+      await this.rpcClient.request(
+        'session/set_model',
+        {
+          sessionId: this.sessionId,
+          modelId: normalized,
+        },
+        this.startupTimeoutMs,
+      );
+      this.model = normalized;
+      this.currentModelId = normalized;
+      return;
+    }
+
+    this.model = normalized;
+    this.currentModelId = normalized;
   }
 
   interrupt(): boolean {
@@ -230,9 +315,10 @@ export class AgyAcpSession {
     });
 
     try {
+      const promptBlocks = buildPromptBlocks(text, options?.imagePaths);
       const promptResult = await this.rpcClient.request<AcpPromptResult>('session/prompt', {
         sessionId: this.sessionId,
-        prompt: [{ type: 'text', text }],
+        prompt: promptBlocks,
       });
 
       const stopReason = normalizeOptionalString(promptResult?.stopReason) ?? 'end_turn';
@@ -374,21 +460,18 @@ export class AgyAcpSession {
         );
       }
 
-      const sessionResult = await rpcClient.request<AcpNewSessionResult>(
-        'session/new',
-        {
-          cwd: this.workingDirectory,
-          mcpServers: [],
-        },
-        this.startupTimeoutMs,
-      );
+      const sessionMeta = await this.resolveSessionMeta();
+      const { result: sessionResult, resumed } = await this.openOrResumeSession(rpcClient, sessionMeta);
 
       const sessionId = normalizeOptionalString(sessionResult?.sessionId);
       if (!sessionId) {
-        throw new Error('ACP session/new did not return a sessionId.');
+        throw new Error('ACP session initialization did not return a sessionId.');
       }
 
-      if (this.model) {
+      this.availableModels = normalizeAvailableModels(sessionResult?.models?.availableModels);
+      this.currentModelId = normalizeOptionalString(sessionResult?.models?.currentModelId) ?? undefined;
+
+      if (this.model && this.model !== this.currentModelId) {
         await rpcClient.request(
           'session/set_model',
           {
@@ -397,6 +480,7 @@ export class AgyAcpSession {
           },
           this.startupTimeoutMs,
         );
+        this.currentModelId = this.model;
       }
 
       this.sessionId = sessionId;
@@ -404,17 +488,19 @@ export class AgyAcpSession {
         this.state = 'ready';
       }
 
-      logger.info('[AgyAcpSession] ACP session created', {
+      logger.info('[AgyAcpSession] ACP session ready', {
         workingDirectory: this.workingDirectory,
         sessionId,
+        resumed,
         currentModeId: sessionResult?.modes?.currentModeId,
-        selectedModelId: this.model ?? sessionResult?.models?.currentModelId,
+        selectedModelId: this.currentModelId,
+        availableModelCount: this.availableModels.length,
       });
 
       this.emitActivity(onActivity, {
         phase: 'ready',
-        reason: 'agy ACP session ready',
-        method: 'session/new',
+        reason: resumed ? 'agy ACP session resumed' : 'agy ACP session ready',
+        method: resumed ? 'session/resume' : 'session/new',
         threadId: sessionId,
       });
     } catch (error) {
@@ -423,6 +509,61 @@ export class AgyAcpSession {
       await this.abortFailedStart(acpProcess, wrapped);
       throw wrapped;
     }
+  }
+
+  private async openOrResumeSession(
+    rpcClient: AgyAcpRpcClient,
+    sessionMeta: AcpSessionMeta | undefined,
+  ): Promise<{ result: AcpNewSessionResult; resumed: boolean }> {
+    if (this.resumeSessionId) {
+      try {
+        const result = await rpcClient.request<AcpNewSessionResult>(
+          'session/resume',
+          {
+            sessionId: this.resumeSessionId,
+            cwd: this.workingDirectory,
+            mcpServers: [],
+            ...(sessionMeta ? { _meta: sessionMeta } : {}),
+          },
+          this.startupTimeoutMs,
+        );
+        return { result, resumed: true };
+      } catch (error) {
+        logger.warn('[AgyAcpSession] session/resume failed; falling back to session/new', {
+          workingDirectory: this.workingDirectory,
+          requestedResumeSessionId: this.resumeSessionId,
+          error: asError(error, 'session/resume failed').message,
+        });
+      }
+    }
+
+    const result = await rpcClient.request<AcpNewSessionResult>(
+      'session/new',
+      {
+        cwd: this.workingDirectory,
+        mcpServers: [],
+        ...(sessionMeta ? { _meta: sessionMeta } : {}),
+      },
+      this.startupTimeoutMs,
+    );
+    return { result, resumed: false };
+  }
+
+  private async resolveSessionMeta(): Promise<AcpSessionMeta | undefined> {
+    const instructions = this.systemInstructionsProvider
+      ? normalizeOptionalString(await this.systemInstructionsProvider())
+      : this.systemInstructions;
+    if (!instructions) {
+      return undefined;
+    }
+
+    return {
+      antigravity: {
+        systemPrompt: {
+          append: instructions,
+        },
+      },
+    };
   }
 
   private handleRpcNotification(method: string, params: Record<string, unknown>): void {
@@ -572,6 +713,97 @@ export class AgyAcpSession {
       });
     }
   }
+}
+
+function normalizeAvailableModels(models: AcpModelInfo[] | undefined): AgentModelOption[] {
+  if (!Array.isArray(models)) {
+    return [];
+  }
+
+  const normalized: AgentModelOption[] = [];
+  for (const item of models) {
+    const modelId = normalizeOptionalString(item?.modelId);
+    if (!modelId) {
+      continue;
+    }
+    normalized.push({
+      modelId,
+      name: normalizeOptionalString(item?.name) ?? modelId,
+      description: normalizeOptionalString(item?.description) ?? undefined,
+    });
+  }
+
+  return normalized;
+}
+
+function buildPromptBlocks(text: string, imagePaths?: string[]): AcpPromptBlock[] {
+  const blocks: AcpPromptBlock[] = [{ type: 'text', text }];
+
+  for (const imagePath of imagePaths ?? []) {
+    if (!existsSync(imagePath)) {
+      throw new Error(`图片文件不存在: ${imagePath}`);
+    }
+
+    const stat = statSync(imagePath);
+    if (stat.size <= 0) {
+      throw new Error(`图片文件为空: ${imagePath}`);
+    }
+    if (stat.size > MAX_IMAGE_BYTES) {
+      throw new Error(`图片文件超过 20MB 限制: ${imagePath}`);
+    }
+
+    const buffer = readFileSync(imagePath);
+    const mimeType = resolveImageMimeType(imagePath, buffer);
+    if (!mimeType) {
+      throw new Error(`不支持的图片格式: ${path.basename(imagePath)}`);
+    }
+
+    blocks.push({
+      type: 'image',
+      data: buffer.toString('base64'),
+      mimeType,
+    });
+  }
+
+  return blocks;
+}
+
+function resolveImageMimeType(filePath: string, buffer: Buffer): string | null {
+  const ext = path.extname(filePath).toLowerCase();
+  if (ext && IMAGE_EXTENSION_MIME_MAP[ext]) {
+    return IMAGE_EXTENSION_MIME_MAP[ext];
+  }
+
+  if (buffer.length >= 8
+    && buffer[0] === 0x89
+    && buffer[1] === 0x50
+    && buffer[2] === 0x4e
+    && buffer[3] === 0x47
+    && buffer[4] === 0x0d
+    && buffer[5] === 0x0a
+    && buffer[6] === 0x1a
+    && buffer[7] === 0x0a) {
+    return 'image/png';
+  }
+
+  if (buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
+    return 'image/jpeg';
+  }
+
+  if (buffer.length >= 6) {
+    const header6 = buffer.subarray(0, 6).toString('ascii');
+    if (header6 === 'GIF87a' || header6 === 'GIF89a') {
+      return 'image/gif';
+    }
+  }
+
+  if (buffer.length >= 12
+    && buffer.subarray(0, 4).toString('ascii') === 'RIFF'
+    && buffer.subarray(8, 12).toString('ascii') === 'WEBP') {
+    return 'image/webp';
+  }
+
+  return null;
 }
 
 function finalizeTurnText(activeTurn: ActiveTurn): string {
