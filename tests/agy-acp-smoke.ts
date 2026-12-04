@@ -8,10 +8,10 @@ process.env.FEISHU_APP_ID = process.env.FEISHU_APP_ID || 'test-app-id';
 process.env.FEISHU_APP_SECRET = process.env.FEISHU_APP_SECRET || 'test-app-secret';
 
 const {
-  GeminiAcpSession,
-  GeminiTurnAbortedError,
-} = require('../src/gemini/session') as typeof import('../src/gemini/session');
-const { resolveGeminiLaunchConfig } = require('../src/gemini/launch') as typeof import('../src/gemini/launch');
+  AgyAcpSession,
+  AgyTurnAbortedError,
+} = require('../src/agy/session') as typeof import('../src/agy/session');
+const { resolveAgyLaunchConfig } = require('../src/agy/launch') as typeof import('../src/agy/launch');
 
 interface RecordedRequest {
   url: string;
@@ -152,9 +152,9 @@ async function main(): Promise<void> {
   const gateway = await startMockGateway();
   const workingDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-feishu-agy-smoke-'));
   const isolatedHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-feishu-agy-home-'));
-  const launchConfig = resolveGeminiLaunchConfig();
+  const launchConfig = resolveAgyLaunchConfig();
 
-  const session = new GeminiAcpSession({
+  const session = new AgyAcpSession({
     workingDirectory,
     model: 'gemini-4-hydrogen-medium',
     commandOverride: launchConfig.executablePath,
@@ -197,7 +197,7 @@ async function main(): Promise<void> {
     });
     await assert.rejects(
       cancelTurnPromise,
-      (error: unknown) => error instanceof GeminiTurnAbortedError,
+      (error: unknown) => error instanceof AgyTurnAbortedError,
     );
     assert.equal(cancelSent, true, 'expected interrupt() to return true');
     assert.equal(session.isAlive(), true, 'expected session to remain alive after cancel');
@@ -205,7 +205,7 @@ async function main(): Promise<void> {
     const turn4 = await session.sendMessage('SMOKE_TURN_4');
     assert.equal(turn4.text, 'SMOKE_POST_CANCEL_OK');
 
-    console.log(`gemini-acp-smoke.ts passed via ${launchConfig.executablePath} (sessionId=${turn1.sessionId})`);
+    console.log(`agy-acp-smoke.ts passed via ${launchConfig.executablePath} (sessionId=${turn1.sessionId})`);
   } finally {
     await session.close();
     await gateway.close();

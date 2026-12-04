@@ -52,8 +52,8 @@ async function main(): Promise<void> {
       if (chatId === 'oc_media_claude') {
         return 'claude';
       }
-      if (chatId === 'oc_media_gemini') {
-        return 'gemini';
+      if (chatId === 'oc_media_agy') {
+        return 'agy';
       }
       return 'codex';
     }) as typeof chatManager.getProvider;
@@ -99,11 +99,11 @@ async function main(): Promise<void> {
     assert.equal(fileDownloadCount, 0);
     assert.equal(sentTexts.at(-1), '当前仅 Codex 支持文件消息，请先使用 /agent 切换到 Codex。');
 
-    const unsupportedGeminiImageTask = parseMessageTask(
-      createEvent('om_media_gemini_img_unsupported', 'oc_media_gemini', 'image', JSON.stringify({ image_key: 'img_ok' })),
+    const unsupportedAgyImageTask = parseMessageTask(
+      createEvent('om_media_agy_img_unsupported', 'oc_media_agy', 'image', JSON.stringify({ image_key: 'img_ok' })),
     );
-    assert.ok(unsupportedGeminiImageTask);
-    assert.equal(await materializeQueuedTask(unsupportedGeminiImageTask), null);
+    assert.ok(unsupportedAgyImageTask);
+    assert.equal(await materializeQueuedTask(unsupportedAgyImageTask), null);
     assert.equal(imageDownloadCount, 0);
     assert.equal(sentTexts.at(-1), '当前仅 Codex 支持图片消息，请先使用 /agent 切换到 Codex。');
 

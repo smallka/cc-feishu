@@ -1,7 +1,7 @@
 import type { ActivityEvent, OnActivityCallback } from '../agent/types';
 import logger from '../utils/logger';
-import { GeminiAcpProcess, GeminiAcpProcessExit } from './acp-process';
-import { GeminiAcpRpcClient } from './acp-rpc';
+import { AgyAcpProcess, AgyAcpProcessExit } from './acp-process';
+import { AgyAcpRpcClient } from './acp-rpc';
 import {
   AcpInitializeResult,
   AcpNewSessionResult,
@@ -9,42 +9,42 @@ import {
   AcpSessionUpdateParams,
   AcpSessionUpdatePayload,
 } from './acp-types';
-import { GeminiAcpSpawnTarget, resolveGeminiAcpSpawnTarget } from './launch';
+import { AgyAcpSpawnTarget, resolveAgyAcpSpawnTarget } from './launch';
 
 const STARTUP_RPC_TIMEOUT_MS = 30_000;
 const ACP_PROTOCOL_VERSION = 1;
 
-export interface GeminiAcpSessionOptions {
+export interface AgyAcpSessionOptions {
   workingDirectory: string;
   model?: string;
   commandOverride?: string;
   authMethodId?: string;
   env?: NodeJS.ProcessEnv;
-  spawnTarget?: GeminiAcpSpawnTarget;
+  spawnTarget?: AgyAcpSpawnTarget;
   startupTimeoutMs?: number;
 }
 
-export interface GeminiSendMessageResult {
+export interface AgySendMessageResult {
   text: string;
   sessionId: string | null;
   stopReason: string;
 }
 
-export interface GeminiSendMessageOptions {
+export interface AgySendMessageOptions {
   onActivity?: OnActivityCallback;
 }
 
-export class GeminiConcurrentTurnError extends Error {
-  constructor(message = 'A Gemini turn is already in progress for this session.') {
+export class AgyConcurrentTurnError extends Error {
+  constructor(message = 'An AGY turn is already in progress for this session.') {
     super(message);
-    this.name = 'GeminiConcurrentTurnError';
+    this.name = 'AgyConcurrentTurnError';
   }
 }
 
-export class GeminiTurnAbortedError extends Error {
-  constructor(message = 'The current Gemini turn was aborted.') {
+export class AgyTurnAbortedError extends Error {
+  constructor(message = 'The current AGY turn was aborted.') {
     super(message);
-    this.name = 'GeminiTurnAbortedError';
+    this.name = 'AgyTurnAbortedError';
   }
 }
 
@@ -58,27 +58,27 @@ interface ActiveTurn {
   hadToolActivitySinceLastText: boolean;
 }
 
-export class GeminiAcpSession {
+export class AgyAcpSession {
   private readonly workingDirectory: string;
   private readonly model?: string;
   private readonly commandOverride?: string;
   private readonly authMethodId?: string;
   private readonly env?: NodeJS.ProcessEnv;
-  private readonly explicitSpawnTarget?: GeminiAcpSpawnTarget;
+  private readonly explicitSpawnTarget?: AgyAcpSpawnTarget;
   private readonly startupTimeoutMs: number;
 
-  private acpProcess: GeminiAcpProcess | null = null;
-  private rpcClient: GeminiAcpRpcClient | null = null;
+  private acpProcess: AgyAcpProcess | null = null;
+  private rpcClient: AgyAcpRpcClient | null = null;
   private unsubscribeLines: (() => void) | null = null;
   private unsubscribeNotifications: (() => void) | null = null;
   private sessionId: string | null = null;
   private state: SessionState = 'cold';
   private activeTurn: ActiveTurn | null = null;
-  private inFlightPromise: Promise<GeminiSendMessageResult> | null = null;
+  private inFlightPromise: Promise<AgySendMessageResult> | null = null;
   private startupPromise: Promise<void> | null = null;
   private closePromise: Promise<void> | null = null;
 
-  constructor(options: GeminiAcpSessionOptions) {
+  constructor(options: AgyAcpSessionOptions) {
     this.workingDirectory = options.workingDirectory;
     this.model = normalizeOptionalString(options.model) ?? undefined;
     this.commandOverride = options.commandOverride;
@@ -90,25 +90,25 @@ export class GeminiAcpSession {
 
   async sendMessage(
     text: string,
-    options?: GeminiSendMessageOptions,
-  ): Promise<GeminiSendMessageResult> {
+    options?: AgySendMessageOptions,
+  ): Promise<AgySendMessageResult> {
     if (this.inFlightPromise) {
-      logger.warn('[GeminiAcpSession] Rejecting concurrent turn', {
+      logger.warn('[AgyAcpSession] Rejecting concurrent turn', {
         workingDirectory: this.workingDirectory,
         sessionId: this.sessionId,
       });
-      throw new GeminiConcurrentTurnError();
+      throw new AgyConcurrentTurnError();
     }
 
     if (this.state === 'closing' || this.state === 'closed') {
-      throw new Error('GeminiAcpSession has been closed.');
+      throw new Error('AgyAcpSession has been closed.');
     }
 
     if (this.state === 'broken') {
-      throw new Error('GeminiAcpSession is broken.');
+      throw new Error('AgyAcpSession is broken.');
     }
 
-    logger.info('[GeminiAcpSession] Sending message via ACP', {
+    logger.info('[AgyAcpSession] Sending message via ACP', {
       workingDirectory: this.workingDirectory,
       sessionId: this.sessionId,
       model: this.model,
@@ -129,7 +129,7 @@ export class GeminiAcpSession {
 
   interrupt(): boolean {
     if (this.state !== 'turn-active' || !this.activeTurn || !this.rpcClient || !this.sessionId) {
-      logger.warn('[GeminiAcpSession] No active turn to interrupt', {
+      logger.warn('[AgyAcpSession] No active turn to interrupt', {
         workingDirectory: this.workingDirectory,
         sessionId: this.sessionId,
         state: this.state,
@@ -137,7 +137,7 @@ export class GeminiAcpSession {
       return false;
     }
 
-    logger.info('[GeminiAcpSession] Interrupting active turn via session/cancel', {
+    logger.info('[AgyAcpSession] Interrupting active turn via session/cancel', {
       workingDirectory: this.workingDirectory,
       sessionId: this.sessionId,
     });
@@ -149,7 +149,7 @@ export class GeminiAcpSession {
       });
       return true;
     } catch (error) {
-      logger.warn('[GeminiAcpSession] Failed to send session/cancel notification', {
+      logger.warn('[AgyAcpSession] Failed to send session/cancel notification', {
         workingDirectory: this.workingDirectory,
         sessionId: this.sessionId,
         error: asError(error, 'session/cancel failed').message,
@@ -203,12 +203,12 @@ export class GeminiAcpSession {
 
   private async runTurn(
     text: string,
-    options?: GeminiSendMessageOptions,
-  ): Promise<GeminiSendMessageResult> {
+    options?: AgySendMessageOptions,
+  ): Promise<AgySendMessageResult> {
     await this.ensureStarted(options?.onActivity);
 
     if (!this.rpcClient || !this.sessionId || this.state !== 'ready') {
-      throw new Error('Gemini ACP session is not ready.');
+      throw new Error('AGY ACP session is not ready.');
     }
 
     const activeTurn: ActiveTurn = {
@@ -238,14 +238,14 @@ export class GeminiAcpSession {
       const stopReason = normalizeOptionalString(promptResult?.stopReason) ?? 'end_turn';
 
       if (stopReason === 'cancelled') {
-        if (this.state === 'turn-active') {
+        if (this.getState() === 'turn-active') {
           this.state = 'ready';
         }
-        throw new GeminiTurnAbortedError();
+        throw new AgyTurnAbortedError();
       }
 
       const finalText = finalizeTurnText(activeTurn);
-      if (this.state === 'turn-active') {
+      if (this.getState() === 'turn-active') {
         this.state = 'ready';
       }
 
@@ -262,19 +262,19 @@ export class GeminiAcpSession {
         stopReason,
       };
     } catch (error) {
-      if (error instanceof GeminiTurnAbortedError) {
+      if (error instanceof AgyTurnAbortedError) {
         throw error;
       }
 
       if (activeTurn.interruptRequested && this.isClosingOrClosed()) {
-        throw new GeminiTurnAbortedError();
+        throw new AgyTurnAbortedError();
       }
 
       if (this.getState() === 'turn-active') {
         this.state = 'broken';
       }
 
-      throw asError(error, 'Gemini ACP turn failed.');
+      throw asError(error, 'AGY ACP turn failed.');
     } finally {
       if (this.activeTurn === activeTurn) {
         this.activeTurn = null;
@@ -292,7 +292,7 @@ export class GeminiAcpSession {
     }
 
     if (this.state !== 'cold') {
-      throw new Error(`Cannot start GeminiAcpSession from state "${this.state}".`);
+      throw new Error(`Cannot start AgyAcpSession from state "${this.state}".`);
     }
 
     this.state = 'starting';
@@ -315,11 +315,11 @@ export class GeminiAcpSession {
       method: 'initialize',
     });
 
-    const spawnTarget = this.explicitSpawnTarget ?? resolveGeminiAcpSpawnTarget({
+    const spawnTarget = this.explicitSpawnTarget ?? resolveAgyAcpSpawnTarget({
       commandOverride: this.commandOverride,
     });
 
-    const acpProcess = new GeminiAcpProcess({
+    const acpProcess = new AgyAcpProcess({
       cwd: this.workingDirectory,
       env: this.env,
       spawnTarget,
@@ -329,7 +329,7 @@ export class GeminiAcpSession {
 
     try {
       acpProcess.start();
-      const rpcClient = new GeminiAcpRpcClient({
+      const rpcClient = new AgyAcpRpcClient({
         stdin: acpProcess.stdin,
         autoApprovePermissions: true,
       });
@@ -359,7 +359,7 @@ export class GeminiAcpSession {
         this.startupTimeoutMs,
       );
 
-      logger.info('[GeminiAcpSession] ACP initialized', {
+      logger.info('[AgyAcpSession] ACP initialized', {
         workingDirectory: this.workingDirectory,
         protocolVersion: initResult?.protocolVersion,
         agentName: initResult?.agentInfo?.name,
@@ -404,7 +404,7 @@ export class GeminiAcpSession {
         this.state = 'ready';
       }
 
-      logger.info('[GeminiAcpSession] ACP session created', {
+      logger.info('[AgyAcpSession] ACP session created', {
         workingDirectory: this.workingDirectory,
         sessionId,
         currentModeId: sessionResult?.modes?.currentModeId,
@@ -419,7 +419,7 @@ export class GeminiAcpSession {
       });
     } catch (error) {
       const stderrTail = acpProcess.getStderrTail();
-      const wrapped = appendStderrTail(asError(error, 'Failed to initialize Gemini ACP session.'), stderrTail);
+      const wrapped = appendStderrTail(asError(error, 'Failed to initialize AGY ACP session.'), stderrTail);
       await this.abortFailedStart(acpProcess, wrapped);
       throw wrapped;
     }
@@ -486,7 +486,7 @@ export class GeminiAcpSession {
     }
   }
 
-  private handleProcessExit(exitedProcess: GeminiAcpProcess, exit: GeminiAcpProcessExit): void {
+  private handleProcessExit(exitedProcess: AgyAcpProcess, exit: AgyAcpProcessExit): void {
     if (this.acpProcess !== exitedProcess) {
       return;
     }
@@ -498,19 +498,19 @@ export class GeminiAcpSession {
 
     const stderrTail = exitedProcess.getStderrTail();
     const exitError = appendStderrTail(
-      new Error(`Gemini ACP process exited unexpectedly (code=${exit.code}, signal=${exit.signal}).`),
+      new Error(`AGY ACP process exited unexpectedly (code=${exit.code}, signal=${exit.signal}).`),
       stderrTail,
     );
 
     this.rpcClient?.closeAllPending(
-      wasClosing ? new Error('Gemini ACP session closed.') : exitError,
+      wasClosing ? new Error('AGY ACP session closed.') : exitError,
     );
     this.detachProcessListeners();
     this.acpProcess = null;
     this.rpcClient = null;
   }
 
-  private async abortFailedStart(acpProcess: GeminiAcpProcess, error: Error): Promise<void> {
+  private async abortFailedStart(acpProcess: AgyAcpProcess, error: Error): Promise<void> {
     if (this.state !== 'closing' && this.state !== 'closed') {
       this.state = 'broken';
     }
@@ -526,7 +526,7 @@ export class GeminiAcpSession {
     try {
       await acpProcess.stop();
     } catch (stopError) {
-      logger.warn('[GeminiAcpSession] Failed stopping ACP process after startup error', {
+      logger.warn('[AgyAcpSession] Failed stopping ACP process after startup error', {
         workingDirectory: this.workingDirectory,
         error: asError(stopError, 'stop failed').message,
       });
@@ -541,7 +541,7 @@ export class GeminiAcpSession {
     this.acpProcess = null;
     this.rpcClient = null;
 
-    rpcToClose?.closeAllPending(new Error('Gemini ACP session closed.'));
+    rpcToClose?.closeAllPending(new Error('AGY ACP session closed.'));
 
     try {
       if (processToStop) {
@@ -567,7 +567,7 @@ export class GeminiAcpSession {
     try {
       callback(event);
     } catch (error) {
-      logger.warn('[GeminiAcpSession] Activity callback failed', {
+      logger.warn('[AgyAcpSession] Activity callback failed', {
         error: asError(error, 'activity callback error').message,
       });
     }

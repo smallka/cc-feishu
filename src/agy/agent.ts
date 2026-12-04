@@ -1,20 +1,20 @@
 import type { ChatAgent, OnErrorCallback, OnResponseCallback, SendMessageOptions } from '../agent/types';
 import config from '../config';
 import logger from '../utils/logger';
-import { resolveGeminiLaunchConfig } from './launch';
+import { resolveAgyLaunchConfig } from './launch';
 import {
-  GeminiAcpSession,
-  GeminiConcurrentTurnError,
-  GeminiTurnAbortedError,
+  AgyAcpSession,
+  AgyConcurrentTurnError,
+  AgyTurnAbortedError,
 } from './session';
 
 let agentCounter = 0;
 
-export class GeminiAgent implements ChatAgent {
+export class AgyAgent implements ChatAgent {
   private readonly agentId: string;
   private readonly chatId: string;
   private readonly cwd: string;
-  private readonly session: GeminiAcpSession;
+  private readonly session: AgyAcpSession;
   private readonly startTime: number;
   private destroyed = false;
   private initialized = false;
@@ -22,23 +22,23 @@ export class GeminiAgent implements ChatAgent {
   private onErrorCallback: OnErrorCallback | null = null;
 
   constructor(chatId: string, cwd: string, resumeSessionId?: string) {
-    this.agentId = `gemini${++agentCounter}`;
+    this.agentId = `agy${++agentCounter}`;
     this.chatId = chatId;
     this.cwd = cwd;
     this.startTime = Date.now();
 
-    const launchConfig = resolveGeminiLaunchConfig();
-    this.session = new GeminiAcpSession({
+    const launchConfig = resolveAgyLaunchConfig();
+    this.session = new AgyAcpSession({
       workingDirectory: cwd,
-      model: config.gemini.model,
+      model: config.agy.model,
       commandOverride: launchConfig.executablePath,
     });
 
-    logger.info('[GeminiAgent] Creating agent', {
+    logger.info('[AgyAgent] Creating agent', {
       chatId,
       agentId: this.agentId,
       cwd,
-      model: config.gemini.model,
+      model: config.agy.model,
       executablePath: launchConfig.executablePath,
       requestedResumeSessionId: resumeSessionId,
       resumeSupported: false,
@@ -47,14 +47,14 @@ export class GeminiAgent implements ChatAgent {
 
   async sendMessage(text: string, options?: SendMessageOptions): Promise<void> {
     if (this.destroyed) {
-      logger.warn('[GeminiAgent] Cannot send message, agent destroyed', {
+      logger.warn('[AgyAgent] Cannot send message, agent destroyed', {
         chatId: this.chatId,
         agentId: this.agentId,
       });
       return;
     }
 
-    logger.info('[GeminiAgent] Sending message', {
+    logger.info('[AgyAgent] Sending message', {
       chatId: this.chatId,
       agentId: this.agentId,
       messageLength: text.length,
@@ -66,7 +66,7 @@ export class GeminiAgent implements ChatAgent {
         onActivity: options?.onActivity,
       });
       this.initialized = true;
-      logger.info('[GeminiAgent] Received response', {
+      logger.info('[AgyAgent] Received response', {
         chatId: this.chatId,
         agentId: this.agentId,
         sessionId: result.sessionId,
@@ -81,8 +81,8 @@ export class GeminiAgent implements ChatAgent {
         await options.onComplete();
       }
     } catch (error) {
-      if (error instanceof GeminiTurnAbortedError) {
-        logger.info('[GeminiAgent] Turn aborted', {
+      if (error instanceof AgyTurnAbortedError) {
+        logger.info('[AgyAgent] Turn aborted', {
           chatId: this.chatId,
           agentId: this.agentId,
           sessionId: this.getSessionId(),
@@ -90,8 +90,8 @@ export class GeminiAgent implements ChatAgent {
         return;
       }
 
-      if (error instanceof GeminiConcurrentTurnError) {
-        logger.warn('[GeminiAgent] Concurrent turn rejected', {
+      if (error instanceof AgyConcurrentTurnError) {
+        logger.warn('[AgyAgent] Concurrent turn rejected', {
           chatId: this.chatId,
           agentId: this.agentId,
         });
@@ -104,14 +104,14 @@ export class GeminiAgent implements ChatAgent {
 
   interrupt(): boolean {
     if (this.destroyed) {
-      logger.warn('[GeminiAgent] Cannot interrupt, agent destroyed', {
+      logger.warn('[AgyAgent] Cannot interrupt, agent destroyed', {
         chatId: this.chatId,
         agentId: this.agentId,
       });
       return false;
     }
 
-    logger.info('[GeminiAgent] Interrupting', {
+    logger.info('[AgyAgent] Interrupting', {
       chatId: this.chatId,
       agentId: this.agentId,
       sessionId: this.getSessionId(),
@@ -137,15 +137,15 @@ export class GeminiAgent implements ChatAgent {
     } catch (sessionError) {
       closeError = sessionError instanceof Error
         ? sessionError
-        : new Error('Failed to destroy Gemini session.');
-      logger.error('[GeminiAgent] Failed to close session', {
+        : new Error('Failed to destroy AGY session.');
+      logger.error('[AgyAgent] Failed to close session', {
         chatId: this.chatId,
         agentId: this.agentId,
         error: closeError.message,
       });
     }
 
-    logger.info('[GeminiAgent] Destroying agent', {
+    logger.info('[AgyAgent] Destroying agent', {
       chatId: this.chatId,
       agentId: this.agentId,
       hadRunningTurn,
@@ -157,7 +157,7 @@ export class GeminiAgent implements ChatAgent {
       try {
         this.onErrorCallback(error);
       } catch (callbackError) {
-        logger.error('[GeminiAgent] Error in onError callback', {
+        logger.error('[AgyAgent] Error in onError callback', {
           agentId: this.agentId,
           error: callbackError,
         });

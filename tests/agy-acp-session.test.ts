@@ -4,15 +4,15 @@ process.env.FEISHU_APP_ID = process.env.FEISHU_APP_ID || 'test-app-id';
 process.env.FEISHU_APP_SECRET = process.env.FEISHU_APP_SECRET || 'test-app-secret';
 
 const {
-  GeminiAcpSession,
-  GeminiConcurrentTurnError,
-  GeminiTurnAbortedError,
-} = require('../src/gemini/session') as typeof import('../src/gemini/session');
+  AgyAcpSession,
+  AgyConcurrentTurnError,
+  AgyTurnAbortedError,
+} = require('../src/agy/session') as typeof import('../src/agy/session');
 
 async function main(): Promise<void> {
   // 1. Streaming concatenation, _meta.reset retry handling, tool call segment split, and activity events
   {
-    const session = new GeminiAcpSession({ workingDirectory: '/tmp/repo' });
+    const session = new AgyAcpSession({ workingDirectory: '/tmp/repo' });
     const activities: Array<{ phase: string; reason: string; method?: string }> = [];
     let resolvePrompt!: (value: { stopReason: string }) => void;
 
@@ -44,7 +44,7 @@ async function main(): Promise<void> {
     assert.equal(session.isRunning(), true);
     await assert.rejects(
       session.sendMessage('concurrent call'),
-      (error: unknown) => error instanceof GeminiConcurrentTurnError,
+      (error: unknown) => error instanceof AgyConcurrentTurnError,
     );
 
     // Partial chunk followed by retry reset
@@ -102,7 +102,7 @@ async function main(): Promise<void> {
 
   // 2. interrupt() sends session/cancel notification and preserves reusable ready state
   {
-    const session = new GeminiAcpSession({ workingDirectory: '/tmp/repo' });
+    const session = new AgyAcpSession({ workingDirectory: '/tmp/repo' });
     const sentNotifications: Array<{ method: string; params: Record<string, unknown> }> = [];
     let resolvePrompt!: (value: { stopReason: string }) => void;
 
@@ -132,7 +132,7 @@ async function main(): Promise<void> {
     resolvePrompt({ stopReason: 'cancelled' });
     await assert.rejects(
       turnPromise,
-      (error: unknown) => error instanceof GeminiTurnAbortedError,
+      (error: unknown) => error instanceof AgyTurnAbortedError,
     );
 
     assert.equal(session.isAlive(), true, 'cancelled turn must keep ACP session alive');
@@ -141,14 +141,14 @@ async function main(): Promise<void> {
 
   // 3. Broken state check
   {
-    const session = new GeminiAcpSession({ workingDirectory: '/tmp/repo' });
+    const session = new AgyAcpSession({ workingDirectory: '/tmp/repo' });
     assert.equal(session.isAlive(), true);
     (session as any).state = 'broken';
     assert.equal(session.isAlive(), false);
     await assert.rejects(session.sendMessage('after broken'), /broken/);
   }
 
-  console.log('gemini-acp-session.test.ts passed');
+  console.log('agy-acp-session.test.ts passed');
 }
 
 void main().catch((error) => {

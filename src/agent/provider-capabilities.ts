@@ -8,7 +8,7 @@ export interface ProviderCapabilities {
   supportsFile: boolean;
 }
 
-export const AGENT_PROVIDERS: readonly AgentProvider[] = ['claude', 'codex', 'gemini'];
+export const AGENT_PROVIDERS: readonly AgentProvider[] = ['claude', 'codex', 'agy'];
 
 const PROVIDER_CAPABILITIES: Record<AgentProvider, ProviderCapabilities> = {
   claude: {
@@ -25,8 +25,8 @@ const PROVIDER_CAPABILITIES: Record<AgentProvider, ProviderCapabilities> = {
     supportsImage: true,
     supportsFile: true,
   },
-  gemini: {
-    displayName: 'Gemini',
+  agy: {
+    displayName: 'AGY',
     supportsSessionResume: false,
     supportsIdleReclaim: true,
     supportsImage: false,

@@ -7,7 +7,7 @@
 - 所需 Agent 已可用
   - 使用 Codex 时，需要本机可执行 `codex`
   - 使用 Claude 时，需要本机可执行 `claude`
-  - 使用 Gemini 时，需要本机可执行 `agy`（Antigravity CLI）并已完成 Google 账号登录
+  - 使用 AGY 时，需要本机可执行 `agy`（Antigravity CLI）并已完成 Google 账号登录
 
 ## 安装步骤
 
@@ -164,7 +164,7 @@ pm2 stop cc-feishu-ts
 | `FEISHU_APP_ID` | 飞书应用 ID | 必填 |
 | `FEISHU_APP_SECRET` | 飞书应用密钥 | 必填 |
 | `FEISHU_ALLOWED_OPEN_IDS` | 允许操作机器人的 `open_id` 白名单（英文逗号分隔） | 空（拒绝所有用户） |
-| `AGENT_PROVIDER` | Agent 类型，可选 `codex` / `claude` / `gemini` | `codex` |
+| `AGENT_PROVIDER` | Agent 类型，可选 `codex` / `claude` / `agy` | `codex` |
 | `AGENT_WORK_ROOT` | 默认工作目录 | 当前进程目录 |
 | `AGENT_IDLE_TTL_MS` | 空闲 Agent 自动回收时间（毫秒） | `14400000`（4 小时） |
 | `AGENT_SESSION_DAY_CUTOFF_HOUR` | 工作日会话切分小时（0-23） | `5` |
@@ -175,7 +175,7 @@ pm2 stop cc-feishu-ts
 | `CODEX_MODEL` | 飞书机器人新建和恢复 Codex 会话时使用的模型 | 沿用 Codex 默认值 |
 | `CODEX_CMD` | 显式指定 Codex 可执行文件路径 | `codex` |
 | `CODEX_DEVELOPER_INSTRUCTIONS` | Codex 新会话基础 developer instructions；设为空白可禁用默认飞书 Bot 上下文 | 内置飞书 Bot 上下文 |
-| `GEMINI_MODEL` | 飞书机器人新建 Gemini（`agy`）会话时指定的模型 ID（可通过 `agy models` 查看） | 沿用 `agy` 默认值 |
+| `AGY_MODEL` | 飞书机器人新建 AGY（`agy`）会话时指定的模型 ID（可通过 `agy models` 查看） | 沿用 `agy` 默认值 |
 | `AGY_CMD` | 显式指定 Antigravity CLI（`agy`）可执行文件路径 | `agy` |
 | `SINGLE_INSTANCE_PORT` | 本地启动锁端口 | `8652` |
 | `NODE_ENV` | 运行环境 | `development` |

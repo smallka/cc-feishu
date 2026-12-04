@@ -3,7 +3,7 @@ import dotenv from 'dotenv';
 
 loadEnvironment();
 
-export type AgentProvider = 'claude' | 'codex' | 'gemini';
+export type AgentProvider = 'claude' | 'codex' | 'agy';
 
 interface Config {
   feishu: {
@@ -26,7 +26,7 @@ interface Config {
     model?: string;
     developerInstructions: string | null;
   };
-  gemini: {
+  agy: {
     model?: string;
   };
   app: {
@@ -55,7 +55,7 @@ function loadEnvironment(): void {
 
 function resolveAgentProvider(): AgentProvider {
   const rawValue = (process.env.AGENT_PROVIDER || 'codex').trim().toLowerCase();
-  if (rawValue === 'claude' || rawValue === 'codex' || rawValue === 'gemini') {
+  if (rawValue === 'claude' || rawValue === 'codex' || rawValue === 'agy') {
     return rawValue;
   }
 
@@ -174,8 +174,8 @@ const config: Config = {
     model: process.env.CODEX_MODEL?.trim() || undefined,
     developerInstructions: resolveCodexDeveloperInstructions(),
   },
-  gemini: {
-    model: process.env.GEMINI_MODEL?.trim() || undefined,
+  agy: {
+    model: process.env.AGY_MODEL?.trim() || undefined,
   },
   app: {
     env: process.env.NODE_ENV || 'development',

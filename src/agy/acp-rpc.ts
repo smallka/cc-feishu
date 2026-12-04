@@ -19,13 +19,13 @@ interface PendingRequest {
   reject: (error: Error) => void;
 }
 
-export interface GeminiAcpRpcClientOptions {
+export interface AgyAcpRpcClientOptions {
   stdin: WritableLike;
   autoApprovePermissions?: boolean;
   logger?: LoggerLike;
 }
 
-export class GeminiAcpRpcClient {
+export class AgyAcpRpcClient {
   private readonly stdin: WritableLike;
   private readonly autoApprovePermissions: boolean;
   private readonly rpcLogger: LoggerLike;
@@ -34,7 +34,7 @@ export class GeminiAcpRpcClient {
 
   private nextRequestId = 1;
 
-  constructor(options: GeminiAcpRpcClientOptions) {
+  constructor(options: AgyAcpRpcClientOptions) {
     this.stdin = options.stdin;
     this.autoApprovePermissions = options.autoApprovePermissions ?? true;
     this.rpcLogger = options.logger ?? logger;
@@ -116,7 +116,7 @@ export class GeminiAcpRpcClient {
     try {
       parsed = JSON.parse(trimmed);
     } catch {
-      this.rpcLogger.warn('[GeminiAcpRpcClient] Ignoring non-JSON stdout line', {
+      this.rpcLogger.warn('[AgyAcpRpcClient] Ignoring non-JSON stdout line', {
         preview: trimmed.slice(0, 200),
       });
       return;
@@ -174,7 +174,7 @@ export class GeminiAcpRpcClient {
       const params = (isObjectRecord(message.params) ? message.params : {}) as AcpRequestPermissionParams;
       const option = selectPermissionOption(params.options, this.autoApprovePermissions);
 
-      this.rpcLogger.info('[GeminiAcpRpcClient] Responding to session/request_permission', {
+      this.rpcLogger.info('[AgyAcpRpcClient] Responding to session/request_permission', {
         toolTitle: params.toolCall?.title,
         toolKind: params.toolCall?.kind,
         selectedOptionId: option?.optionId ?? null,
@@ -189,7 +189,7 @@ export class GeminiAcpRpcClient {
       return;
     }
 
-    this.rpcLogger.warn('[GeminiAcpRpcClient] Rejecting unsupported server request', {
+    this.rpcLogger.warn('[AgyAcpRpcClient] Rejecting unsupported server request', {
       method: message.method,
     });
     this.respondError(message.id, -32601, `Method not supported by client: ${message.method}`);
@@ -259,7 +259,6 @@ function extractReadableErrorMessage(rawMessage: unknown): string | null {
     return null;
   }
 
-  // Gemini CLI sometimes wraps upstream JSON error payloads inside nested JSON strings.
   for (let depth = 0; depth < 3; depth += 1) {
     if (!current.startsWith('{')) {
       break;

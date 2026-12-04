@@ -83,7 +83,7 @@ class FakeAgent implements ChatAgent {
   }
 }
 
-function createHarness(defaultProvider: 'claude' | 'codex' | 'gemini' = 'codex') {
+function createHarness(defaultProvider: 'claude' | 'codex' | 'agy' = 'codex') {
   let nowMs = 1_000;
   const timers: TimerEntry[] = [];
   const createdAgents: FakeAgent[] = [];
@@ -206,22 +206,22 @@ async function main(): Promise<void> {
   }
 
   {
-    const harness = createHarness('gemini');
+    const harness = createHarness('agy');
 
-    await harness.manager.sendMessage('oc_gemini_idle', 'hello gemini');
+    await harness.manager.sendMessage('oc_agy_idle', 'hello agy');
     assert.equal(harness.createdAgents.length, 1);
-    assert.equal(harness.timers.length, 1, 'gemini ACP agents should schedule idle reclaim');
-    assert.match(harness.manager.getSessionInfo('oc_gemini_idle'), /空闲回收:/);
+    assert.equal(harness.timers.length, 1, 'agy ACP agents should schedule idle reclaim');
+    assert.match(harness.manager.getSessionInfo('oc_agy_idle'), /空闲回收:/);
 
     harness.advance(30_000);
     await harness.fireTimer();
 
     assert.equal(harness.createdAgents[0].destroyCalls, 1);
-    assert.match(harness.manager.getSessionInfo('oc_gemini_idle'), /当前没有活跃会话/);
+    assert.match(harness.manager.getSessionInfo('oc_agy_idle'), /当前没有活跃会话/);
 
-    await harness.manager.sendMessage('oc_gemini_idle', '继续刚才的');
+    await harness.manager.sendMessage('oc_agy_idle', '继续刚才的');
     assert.equal(harness.createdAgents.length, 2);
-    assert.equal(harness.capturedOptions[1].provider, 'gemini');
+    assert.equal(harness.capturedOptions[1].provider, 'agy');
     assert.equal(harness.capturedOptions[1].resumeSessionId, undefined);
   }
 

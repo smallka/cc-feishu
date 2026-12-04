@@ -94,19 +94,19 @@ async function main(): Promise<void> {
       });
 
       withEnv({
-        AGENT_PROVIDER: 'gemini',
-        GEMINI_MODEL: ' gemini-4-neon-high ',
+        AGENT_PROVIDER: 'agy',
+        AGY_MODEL: ' gemini-4-neon-high ',
       }, () => {
         const config = loadConfig();
-        assert.equal(config.agent.provider, 'gemini');
-        assert.equal(config.gemini.model, 'gemini-4-neon-high');
+        assert.equal(config.agent.provider, 'agy');
+        assert.equal(config.agy.model, 'gemini-4-neon-high');
       });
 
       withEnv({
-        GEMINI_MODEL: '   ',
+        AGY_MODEL: '   ',
       }, () => {
         const config = loadConfig();
-        assert.equal(config.gemini.model, undefined);
+        assert.equal(config.agy.model, undefined);
       });
 
       process.chdir(sandboxRoot);

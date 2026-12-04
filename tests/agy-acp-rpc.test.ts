@@ -4,8 +4,8 @@ process.env.FEISHU_APP_ID = process.env.FEISHU_APP_ID || 'test-app-id';
 process.env.FEISHU_APP_SECRET = process.env.FEISHU_APP_SECRET || 'test-app-secret';
 
 const {
-  GeminiAcpRpcClient,
-} = require('../src/gemini/acp-rpc') as typeof import('../src/gemini/acp-rpc');
+  AgyAcpRpcClient,
+} = require('../src/agy/acp-rpc') as typeof import('../src/agy/acp-rpc');
 
 function createFakeStdin() {
   const writes: string[] = [];
@@ -28,7 +28,7 @@ async function main(): Promise<void> {
   {
     const fake = createFakeStdin();
     const notifications: Array<{ method: string; params: Record<string, unknown> }> = [];
-    const client = new GeminiAcpRpcClient({ stdin: fake.stdin });
+    const client = new AgyAcpRpcClient({ stdin: fake.stdin });
     client.onNotification((method, params) => {
       notifications.push({ method, params });
     });
@@ -64,7 +64,7 @@ async function main(): Promise<void> {
   // 2. Permission server request auto-approve + unsupported server request error
   {
     const fake = createFakeStdin();
-    const client = new GeminiAcpRpcClient({ stdin: fake.stdin, autoApprovePermissions: true });
+    const client = new AgyAcpRpcClient({ stdin: fake.stdin, autoApprovePermissions: true });
 
     client.handleLine(JSON.stringify({
       jsonrpc: '2.0',
@@ -107,7 +107,7 @@ async function main(): Promise<void> {
   // 3. Nested upstream JSON error payload extraction
   {
     const fake = createFakeStdin();
-    const client = new GeminiAcpRpcClient({ stdin: fake.stdin });
+    const client = new AgyAcpRpcClient({ stdin: fake.stdin });
     const reqPromise = client.request('session/prompt', { sessionId: 'sess-1', prompt: [] });
 
     const nestedPayload = JSON.stringify({
@@ -136,13 +136,13 @@ async function main(): Promise<void> {
   // 4. closeAllPending rejects in-flight requests
   {
     const fake = createFakeStdin();
-    const client = new GeminiAcpRpcClient({ stdin: fake.stdin });
+    const client = new AgyAcpRpcClient({ stdin: fake.stdin });
     const reqPromise = client.request('initialize', {});
     client.closeAllPending(new Error('process exited'));
     await assert.rejects(reqPromise, /process exited/);
   }
 
-  console.log('gemini-acp-rpc.test.ts passed');
+  console.log('agy-acp-rpc.test.ts passed');
 }
 
 void main().catch((error) => {

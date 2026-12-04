@@ -1,12 +1,12 @@
 import { ChildProcessWithoutNullStreams, spawn } from 'node:child_process';
 import readline from 'node:readline';
 import logger from '../utils/logger';
-import { GeminiAcpSpawnTarget, resolveGeminiAcpSpawnTarget } from './launch';
+import { AgyAcpSpawnTarget, resolveAgyAcpSpawnTarget } from './launch';
 
 const DEFAULT_STDERR_TAIL_BYTES = 2048;
 const STOP_EXIT_TIMEOUT_MS = 3000;
 
-type ExitListener = (exit: GeminiAcpProcessExit) => void;
+type ExitListener = (exit: AgyAcpProcessExit) => void;
 type LineListener = (line: string) => void;
 type LoggerLike = Pick<typeof logger, 'info' | 'warn' | 'error'>;
 type TaskKill = (pid: number | undefined) => Promise<void>;
@@ -35,28 +35,28 @@ type AcpProcessHandle = Pick<
   once(event: 'error', listener: (error: Error) => void): AcpProcessHandle;
 };
 
-export interface GeminiAcpProcessOptions {
+export interface AgyAcpProcessOptions {
   cwd?: string;
   env?: NodeJS.ProcessEnv;
   stderrTailBytes?: number;
   stopExitTimeoutMs?: number;
-  spawnTarget?: GeminiAcpSpawnTarget;
+  spawnTarget?: AgyAcpSpawnTarget;
   spawnFactory?: SpawnFactory;
   taskKill?: TaskKill;
   logger?: LoggerLike;
 }
 
-export interface GeminiAcpProcessExit {
+export interface AgyAcpProcessExit {
   code: number | null;
   signal: NodeJS.Signals | null;
 }
 
-export class GeminiAcpProcess {
+export class AgyAcpProcess {
   private readonly cwd?: string;
   private readonly env?: NodeJS.ProcessEnv;
   private readonly stderrTailBytes: number;
   private readonly stopExitTimeoutMs: number;
-  private readonly spawnTarget?: GeminiAcpSpawnTarget;
+  private readonly spawnTarget?: AgyAcpSpawnTarget;
   private readonly spawnFactory: SpawnFactory;
   private readonly taskKill: TaskKill;
   private readonly processLogger: LoggerLike;
@@ -66,11 +66,11 @@ export class GeminiAcpProcess {
 
   private child: AcpProcessHandle | null = null;
   private readlineInterface: readline.Interface | null = null;
-  private exitPromise: Promise<GeminiAcpProcessExit> | null = null;
-  private resolvedExit: GeminiAcpProcessExit | null = null;
+  private exitPromise: Promise<AgyAcpProcessExit> | null = null;
+  private resolvedExit: AgyAcpProcessExit | null = null;
   private stopping = false;
 
-  constructor(options: GeminiAcpProcessOptions = {}) {
+  constructor(options: AgyAcpProcessOptions = {}) {
     this.cwd = options.cwd;
     this.env = options.env;
     this.stderrTailBytes = options.stderrTailBytes ?? DEFAULT_STDERR_TAIL_BYTES;
@@ -83,7 +83,7 @@ export class GeminiAcpProcess {
 
   get stdin(): NodeJS.WritableStream {
     if (!this.child?.stdin) {
-      throw new Error('Gemini ACP process has not been started.');
+      throw new Error('AGY ACP process has not been started.');
     }
 
     return this.child.stdin;
@@ -91,10 +91,10 @@ export class GeminiAcpProcess {
 
   start(): void {
     if (this.child) {
-      throw new Error('Gemini ACP process is already running.');
+      throw new Error('AGY ACP process is already running.');
     }
 
-    const spawnTarget = this.spawnTarget ?? resolveGeminiAcpSpawnTarget();
+    const spawnTarget = this.spawnTarget ?? resolveAgyAcpSpawnTarget();
     const child = this.spawnFactory(spawnTarget.command, spawnTarget.args, {
       cwd: this.cwd,
       env: this.env ?? process.env,
@@ -105,16 +105,16 @@ export class GeminiAcpProcess {
     this.stopping = false;
     this.stderrChunks.length = 0;
     this.resolvedExit = null;
-    let settleExit: ((exit: GeminiAcpProcessExit) => void) | null = null;
+    let settleExit: ((exit: AgyAcpProcessExit) => void) | null = null;
     let exitFinalized = false;
-    this.exitPromise = new Promise<GeminiAcpProcessExit>((resolve) => {
+    this.exitPromise = new Promise<AgyAcpProcessExit>((resolve) => {
       settleExit = resolve;
       child.once('exit', (code, signal) => {
         finalizeExit({ code, signal });
       });
     });
 
-    const finalizeExit = (exit: GeminiAcpProcessExit, error?: Error) => {
+    const finalizeExit = (exit: AgyAcpProcessExit, error?: Error) => {
       if (exitFinalized) {
         return;
       }
@@ -122,13 +122,13 @@ export class GeminiAcpProcess {
       exitFinalized = true;
       this.resolvedExit = exit;
       if (error) {
-        this.processLogger.error('[GeminiAcpProcess] ACP process error', {
+        this.processLogger.error('[AgyAcpProcess] ACP process error', {
           error,
           stopping: this.stopping,
           stderrTail: this.getStderrTail(),
         });
       } else {
-        this.processLogger.info('[GeminiAcpProcess] ACP process exited', {
+        this.processLogger.info('[AgyAcpProcess] ACP process exited', {
           code: exit.code,
           signal: exit.signal,
           stopping: this.stopping,
@@ -160,14 +160,14 @@ export class GeminiAcpProcess {
       finalizeExit({ code: child.exitCode, signal: child.signalCode }, error);
     });
 
-    this.processLogger.info('[GeminiAcpProcess] started ACP process', {
+    this.processLogger.info('[AgyAcpProcess] started ACP process', {
       pid: child.pid,
       cwd: this.cwd,
       launchDescription: spawnTarget.launchDescription,
     });
   }
 
-  async stop(): Promise<GeminiAcpProcessExit | null> {
+  async stop(): Promise<AgyAcpProcessExit | null> {
     if (!this.child) {
       return this.resolvedExit;
     }
@@ -220,7 +220,7 @@ export class GeminiAcpProcess {
     throw new Error(buildStopTimeoutMessage(child.pid, this.getStderrTail()));
   }
 
-  onExit(listener?: ExitListener): Promise<GeminiAcpProcessExit> {
+  onExit(listener?: ExitListener): Promise<AgyAcpProcessExit> {
     if (listener) {
       this.exitListeners.add(listener);
     }
@@ -230,7 +230,7 @@ export class GeminiAcpProcess {
     }
 
     if (!this.exitPromise) {
-      return Promise.reject(new Error('Gemini ACP process has not been started.'));
+      return Promise.reject(new Error('AGY ACP process has not been started.'));
     }
 
     return this.exitPromise;
@@ -327,7 +327,7 @@ async function waitForPromise<T>(promise: Promise<T>, timeoutMs: number): Promis
 }
 
 function buildStopTimeoutMessage(pid: number | undefined, stderrTail: string): string {
-  const baseMessage = `Gemini ACP process did not exit after stop attempts${pid ? ` (pid=${pid})` : ''}.`;
+  const baseMessage = `AGY ACP process did not exit after stop attempts${pid ? ` (pid=${pid})` : ''}.`;
   if (!stderrTail) {
     return baseMessage;
   }

@@ -92,7 +92,7 @@ async function main(): Promise<void> {
     chatManager.switchCwd = (async (_chatId: string, cwd: string) => {
       switchedCwds.push(cwd);
     }) as typeof chatManager.switchCwd;
-    chatManager.switchProvider = (async (_chatId: string, provider: 'claude' | 'codex' | 'gemini') => {
+    chatManager.switchProvider = (async (_chatId: string, provider: 'claude' | 'codex' | 'agy') => {
       switchedProviders.push(provider);
       return { changed: true, cwd: 'C:\\work' };
     }) as typeof chatManager.switchProvider;

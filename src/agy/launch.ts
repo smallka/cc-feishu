@@ -2,30 +2,30 @@ import { existsSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-export interface GeminiLaunchConfig {
+export interface AgyLaunchConfig {
   executablePath: string;
 }
 
-export interface GeminiLaunchResolveOptions {
+export interface AgyLaunchResolveOptions {
   platform?: NodeJS.Platform;
   env?: NodeJS.ProcessEnv;
   homeDir?: string;
   existsSyncFn?: (filePath: string) => boolean;
 }
 
-export interface GeminiAcpSpawnTarget {
+export interface AgyAcpSpawnTarget {
   command: string;
   args: string[];
   launchDescription: string;
 }
 
-export interface GeminiAcpSpawnOptions extends GeminiLaunchResolveOptions {
+export interface AgyAcpSpawnOptions extends AgyLaunchResolveOptions {
   commandOverride?: string;
 }
 
-export function resolveGeminiLaunchConfig(
-  options: GeminiLaunchResolveOptions = {},
-): GeminiLaunchConfig {
+export function resolveAgyLaunchConfig(
+  options: AgyLaunchResolveOptions = {},
+): AgyLaunchConfig {
   const env = options.env ?? process.env;
   const agyCmd = readAgyCommandOverride(env);
   if (agyCmd) {
@@ -53,16 +53,16 @@ export function resolveGeminiLaunchConfig(
   };
 }
 
-export function buildGeminiAcpArgs(): string[] {
+export function buildAgyAcpArgs(): string[] {
   return ['acp', '--dangerously-skip-permissions'];
 }
 
-export function resolveGeminiAcpSpawnTarget(
-  options: GeminiAcpSpawnOptions = {},
-): GeminiAcpSpawnTarget {
+export function resolveAgyAcpSpawnTarget(
+  options: AgyAcpSpawnOptions = {},
+): AgyAcpSpawnTarget {
   const executablePath = options.commandOverride?.trim()
-    || resolveGeminiLaunchConfig(options).executablePath;
-  const acpArgs = buildGeminiAcpArgs();
+    || resolveAgyLaunchConfig(options).executablePath;
+  const acpArgs = buildAgyAcpArgs();
   const platform = options.platform ?? process.platform;
   const argsDisplay = acpArgs.join(' ');
 

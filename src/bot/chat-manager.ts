@@ -338,7 +338,7 @@ export class ChatManager {
         return getCodexRecentDirectories(limit);
       case 'claude':
         return getClaudeRecentDirectories(limit);
-      case 'gemini':
+      case 'agy':
       default:
         return [];
     }
@@ -594,7 +594,7 @@ export class ChatManager {
         return getCodexValidSessions(cwd, this.defaultCwd, limit);
       case 'claude':
         return getClaudeValidSessions(cwd, this.defaultCwd, limit);
-      case 'gemini':
+      case 'agy':
       default:
         return [];
     }
@@ -607,7 +607,7 @@ export class ChatManager {
         return getCodexSessionList(cwd, this.defaultCwd);
       case 'claude':
         return getClaudeSessionList(cwd, this.defaultCwd);
-      case 'gemini':
+      case 'agy':
       default:
         return [];
     }

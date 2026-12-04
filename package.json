@@ -12,7 +12,7 @@
     "test:unit": "node tests/run-unit-tests.js",
     "verify:codex-minimal": "npm run build && node dist/codex-minimal/verify.js",
     "test:smoke:codex-app-server": "ts-node tests/codex-app-server-smoke.ts",
-    "test:smoke:gemini-acp": "ts-node tests/gemini-acp-smoke.ts",
+    "test:smoke:agy-acp": "ts-node tests/agy-acp-smoke.ts",
     "test:e2e:feishu": "ts-node tests/feishu-api-e2e.ts",
     "test:e2e:feishu-codex-prompt": "ts-node tests/feishu-codex-prompt-e2e.ts",
     "test:e2e:feishu-codex-ppt-upload": "ts-node tests/feishu-codex-ppt-upload-e2e.ts",

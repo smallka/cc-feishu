@@ -171,8 +171,8 @@ function getConfiguredProviderModel(provider: AgentProvider): string | null {
       return config.claude.model;
     case 'codex':
       return config.codex.model ?? null;
-    case 'gemini':
-      return config.gemini.model ?? null;
+    case 'agy':
+      return config.agy.model ?? null;
   }
 }
 
