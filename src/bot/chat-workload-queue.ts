@@ -394,7 +394,7 @@ function formatActivityPhase(phase: ActivityPhase): string {
     case 'received':
       return '消息已出队';
     case 'starting':
-      return '启动 app-server';
+      return '启动 Agent 会话';
     case 'ready':
       return '会话已就绪';
     case 'turn_starting':

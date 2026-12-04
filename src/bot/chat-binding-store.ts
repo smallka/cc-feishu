@@ -1,22 +1,36 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
 import path from 'path';
 
-import config from '../config';
+import config, { type AgentProvider } from '../config';
 
 export interface ChatBinding {
   cwd: string;
   updatedAt: string;
 }
 
+export interface PersistedChatState {
+  provider?: AgentProvider;
+  modelOverride?: string;
+  sessionId?: string;
+  lastActiveAt?: number;
+  updatedAt: string;
+}
+
+export type PersistedChatStateInput = Omit<PersistedChatState, 'updatedAt'>;
+
 interface ChatBindingsDocument {
   version: 1;
   bindings: Record<string, ChatBinding>;
+  chatStates?: Record<string, PersistedChatState>;
 }
 
 const EMPTY_DOCUMENT: ChatBindingsDocument = {
   version: 1,
   bindings: {},
+  chatStates: {},
 };
+
+const VALID_PROVIDERS: ReadonlySet<string> = new Set(['claude', 'codex', 'agy']);
 
 export class ChatBindingStore {
   private readonly filePath: string;
@@ -41,11 +55,55 @@ export class ChatBindingStore {
     return binding;
   }
 
+  getChatState(chatId: string): PersistedChatState | null {
+    const document = this.readDocument();
+    const raw = document.chatStates?.[chatId];
+    if (!raw || typeof raw !== 'object') {
+      return null;
+    }
+
+    const normalized = normalizePersistedChatState(raw);
+    return normalized;
+  }
+
+  setChatState(chatId: string, input: PersistedChatStateInput): PersistedChatState {
+    const document = this.readDocument();
+    const chatStates = document.chatStates ?? {};
+    const state: PersistedChatState = {
+      ...(input.provider && VALID_PROVIDERS.has(input.provider) ? { provider: input.provider } : {}),
+      ...(typeof input.modelOverride === 'string' && input.modelOverride.trim()
+        ? { modelOverride: input.modelOverride.trim() }
+        : {}),
+      ...(typeof input.sessionId === 'string' && input.sessionId.trim()
+        ? { sessionId: input.sessionId.trim() }
+        : {}),
+      ...(typeof input.lastActiveAt === 'number' && Number.isFinite(input.lastActiveAt)
+        ? { lastActiveAt: input.lastActiveAt }
+        : {}),
+      updatedAt: new Date().toISOString(),
+    };
+    chatStates[chatId] = state;
+    document.chatStates = chatStates;
+    this.writeDocument(document);
+    return state;
+  }
+
+  clearChatState(chatId: string): void {
+    const document = this.readDocument();
+    if (!document.chatStates || !(chatId in document.chatStates)) {
+      return;
+    }
+
+    delete document.chatStates[chatId];
+    this.writeDocument(document);
+  }
+
   private readDocument(): ChatBindingsDocument {
     if (!existsSync(this.filePath)) {
       return {
         version: EMPTY_DOCUMENT.version,
         bindings: {},
+        chatStates: {},
       };
     }
 
@@ -54,6 +112,7 @@ export class ChatBindingStore {
       return {
         version: EMPTY_DOCUMENT.version,
         bindings: {},
+        chatStates: {},
       };
     }
 
@@ -61,13 +120,48 @@ export class ChatBindingStore {
     return {
       version: 1,
       bindings: parsed.bindings ?? {},
+      chatStates: parsed.chatStates ?? {},
     };
   }
 
   private writeDocument(document: ChatBindingsDocument): void {
     mkdirSync(path.dirname(this.filePath), { recursive: true });
-    writeFileSync(this.filePath, `${JSON.stringify(document, null, 2)}\n`, 'utf8');
+    const serialized: ChatBindingsDocument = {
+      version: 1,
+      bindings: document.bindings,
+      ...(document.chatStates && Object.keys(document.chatStates).length > 0
+        ? { chatStates: document.chatStates }
+        : {}),
+    };
+    writeFileSync(this.filePath, `${JSON.stringify(serialized, null, 2)}\n`, 'utf8');
   }
+}
+
+function normalizePersistedChatState(raw: PersistedChatState): PersistedChatState | null {
+  const provider = typeof raw.provider === 'string' && VALID_PROVIDERS.has(raw.provider)
+    ? (raw.provider as AgentProvider)
+    : undefined;
+  const modelOverride = typeof raw.modelOverride === 'string' && raw.modelOverride.trim()
+    ? raw.modelOverride.trim()
+    : undefined;
+  const sessionId = typeof raw.sessionId === 'string' && raw.sessionId.trim()
+    ? raw.sessionId.trim()
+    : undefined;
+  const lastActiveAt = typeof raw.lastActiveAt === 'number' && Number.isFinite(raw.lastActiveAt)
+    ? raw.lastActiveAt
+    : undefined;
+
+  if (!provider && !modelOverride && !sessionId && lastActiveAt === undefined) {
+    return null;
+  }
+
+  return {
+    ...(provider ? { provider } : {}),
+    ...(modelOverride ? { modelOverride } : {}),
+    ...(sessionId ? { sessionId } : {}),
+    ...(lastActiveAt !== undefined ? { lastActiveAt } : {}),
+    updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : '',
+  };
 }
 
 export const chatBindingStore = new ChatBindingStore();

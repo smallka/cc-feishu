@@ -7,19 +7,40 @@ import { AgyAcpProcess, AgyAcpProcessExit } from './acp-process';
 import { AgyAcpRpcClient } from './acp-rpc';
 import {
   AcpInitializeResult,
-  AcpModelInfo,
   AcpNewSessionResult,
   AcpPromptBlock,
   AcpPromptResult,
-  AcpSessionListResult,
   AcpSessionMeta,
   AcpSessionUpdateParams,
   AcpSessionUpdatePayload,
 } from './acp-types';
+import {
+  AgyAuthError,
+  AgyConcurrentTurnError,
+  AgyInputValidationError,
+  AgyInvalidModelError,
+  AgyTurnAbortedError,
+  isAcpAuthError,
+  isAcpInvalidModelError,
+} from './errors';
 import { AgyAcpSpawnTarget, resolveAgyAcpSpawnTarget } from './launch';
-import { mapAcpSessionListToSummaries } from './session-history';
+import {
+  listAllAcpSessions,
+  normalizeAcpModels,
+  setCachedAgyAvailableModels,
+} from './session-history';
+
+export {
+  AgyAuthError,
+  AgyConcurrentTurnError,
+  AgyInputValidationError,
+  AgyInvalidModelError,
+  AgyTurnAbortedError,
+} from './errors';
 
 const STARTUP_RPC_TIMEOUT_MS = 30_000;
+const CLOSE_RPC_TIMEOUT_MS = 1_500;
+const DEFAULT_STARTUP_RETRIES = 1;
 const ACP_PROTOCOL_VERSION = 1;
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 
@@ -36,37 +57,26 @@ export interface AgyAcpSessionOptions {
   model?: string;
   resumeSessionId?: string;
   commandOverride?: string;
+  /** Optional ACP authenticate methodId (used by local mock smoke tests without OAuth). */
   authMethodId?: string;
   systemInstructions?: string | null;
   systemInstructionsProvider?: () => Promise<string | null>;
   env?: NodeJS.ProcessEnv;
   spawnTarget?: AgyAcpSpawnTarget;
   startupTimeoutMs?: number;
+  startupRetries?: number;
 }
 
 export interface AgySendMessageResult {
   text: string;
   sessionId: string | null;
   stopReason: string;
+  hadToolCalls: boolean;
 }
 
 export interface AgySendMessageOptions {
   onActivity?: OnActivityCallback;
   imagePaths?: string[];
-}
-
-export class AgyConcurrentTurnError extends Error {
-  constructor(message = 'An AGY turn is already in progress for this session.') {
-    super(message);
-    this.name = 'AgyConcurrentTurnError';
-  }
-}
-
-export class AgyTurnAbortedError extends Error {
-  constructor(message = 'The current AGY turn was aborted.') {
-    super(message);
-    this.name = 'AgyTurnAbortedError';
-  }
 }
 
 type SessionState = 'cold' | 'starting' | 'ready' | 'turn-active' | 'closing' | 'closed' | 'broken';
@@ -77,6 +87,7 @@ interface ActiveTurn {
   segments: string[];
   currentSegment: string;
   hadToolActivitySinceLastText: boolean;
+  hadToolCalls: boolean;
 }
 
 export class AgyAcpSession {
@@ -89,6 +100,7 @@ export class AgyAcpSession {
   private readonly env?: NodeJS.ProcessEnv;
   private readonly explicitSpawnTarget?: AgyAcpSpawnTarget;
   private readonly startupTimeoutMs: number;
+  private readonly startupRetries: number;
 
   private model?: string;
   private currentModelId?: string;
@@ -115,6 +127,7 @@ export class AgyAcpSession {
     this.env = options.env;
     this.explicitSpawnTarget = options.spawnTarget;
     this.startupTimeoutMs = options.startupTimeoutMs ?? STARTUP_RPC_TIMEOUT_MS;
+    this.startupRetries = options.startupRetries ?? DEFAULT_STARTUP_RETRIES;
   }
 
   async ensureReady(): Promise<void> {
@@ -141,6 +154,9 @@ export class AgyAcpSession {
       throw new Error('AgyAcpSession is broken.');
     }
 
+    // Validate and encode prompt blocks (e.g. images) before touching session state or starting a process.
+    const promptBlocks = buildPromptBlocks(text, options?.imagePaths);
+
     logger.info('[AgyAcpSession] Sending message via ACP', {
       workingDirectory: this.workingDirectory,
       sessionId: this.sessionId,
@@ -149,7 +165,7 @@ export class AgyAcpSession {
       imageCount: options?.imagePaths?.length ?? 0,
     });
 
-    const runPromise = this.runTurn(text, options);
+    const runPromise = this.runTurn(promptBlocks, options);
     this.inFlightPromise = runPromise;
 
     try {
@@ -167,12 +183,7 @@ export class AgyAcpSession {
       throw new Error('AGY ACP session is not ready.');
     }
 
-    const result = await this.rpcClient.request<AcpSessionListResult>(
-      'session/list',
-      cwd ? { cwd } : {},
-      this.startupTimeoutMs,
-    );
-    return mapAcpSessionListToSummaries(result?.sessions);
+    return listAllAcpSessions(this.rpcClient, cwd, this.startupTimeoutMs);
   }
 
   async getAvailableModels(): Promise<AgentModelOption[]> {
@@ -194,15 +205,30 @@ export class AgyAcpSession {
       throw new Error(`Cannot change model from state "${this.state}".`);
     }
 
+    if (this.state === 'turn-active' || Boolean(this.inFlightPromise)) {
+      throw new Error('当前有任务正在执行，请等待任务完成或先 /stop 后再切换模型。');
+    }
+
+    if (this.availableModels.length > 0 && !this.availableModels.some((item) => item.modelId === normalized)) {
+      throw new AgyInvalidModelError(normalized);
+    }
+
     if (this.rpcClient && this.sessionId) {
-      await this.rpcClient.request(
-        'session/set_model',
-        {
-          sessionId: this.sessionId,
-          modelId: normalized,
-        },
-        this.startupTimeoutMs,
-      );
+      try {
+        await this.rpcClient.request(
+          'session/set_model',
+          {
+            sessionId: this.sessionId,
+            modelId: normalized,
+          },
+          this.startupTimeoutMs,
+        );
+      } catch (error) {
+        if (isAcpInvalidModelError(error)) {
+          throw new AgyInvalidModelError(normalized, asError(error, 'invalid model').message);
+        }
+        throw error;
+      }
       this.model = normalized;
       this.currentModelId = normalized;
       return;
@@ -287,7 +313,7 @@ export class AgyAcpSession {
   }
 
   private async runTurn(
-    text: string,
+    promptBlocks: AcpPromptBlock[],
     options?: AgySendMessageOptions,
   ): Promise<AgySendMessageResult> {
     await this.ensureStarted(options?.onActivity);
@@ -302,6 +328,7 @@ export class AgyAcpSession {
       segments: [],
       currentSegment: '',
       hadToolActivitySinceLastText: false,
+      hadToolCalls: false,
     };
 
     this.activeTurn = activeTurn;
@@ -315,7 +342,6 @@ export class AgyAcpSession {
     });
 
     try {
-      const promptBlocks = buildPromptBlocks(text, options?.imagePaths);
       const promptResult = await this.rpcClient.request<AcpPromptResult>('session/prompt', {
         sessionId: this.sessionId,
         prompt: promptBlocks,
@@ -346,6 +372,7 @@ export class AgyAcpSession {
         text: finalText,
         sessionId: this.sessionId,
         stopReason,
+        hadToolCalls: activeTurn.hadToolCalls,
       };
     } catch (error) {
       if (error instanceof AgyTurnAbortedError) {
@@ -381,8 +408,7 @@ export class AgyAcpSession {
       throw new Error(`Cannot start AgyAcpSession from state "${this.state}".`);
     }
 
-    this.state = 'starting';
-    const task = this.startProcessAndSession(onActivity);
+    const task = this.startWithRetry(onActivity);
     this.startupPromise = task;
 
     try {
@@ -394,10 +420,55 @@ export class AgyAcpSession {
     }
   }
 
-  private async startProcessAndSession(onActivity?: OnActivityCallback): Promise<void> {
+  private async startWithRetry(onActivity?: OnActivityCallback): Promise<void> {
+    const maxAttempts = Math.max(0, this.startupRetries) + 1;
+    let lastError: Error | null = null;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      if (this.isClosingOrClosed()) {
+        throw new Error('AgyAcpSession has been closed.');
+      }
+
+      this.state = 'starting';
+      try {
+        await this.startProcessAndSession(onActivity, attempt);
+        return;
+      } catch (error) {
+        lastError = asError(error, 'Failed to initialize AGY ACP session.');
+        const nonRetryable = error instanceof AgyAuthError
+          || error instanceof AgyInvalidModelError
+          || this.isClosingOrClosed();
+
+        if (nonRetryable || attempt >= maxAttempts) {
+          if (!this.isClosingOrClosed()) {
+            this.state = 'broken';
+          }
+          throw lastError;
+        }
+
+        logger.warn('[AgyAcpSession] Startup attempt failed; retrying once', {
+          workingDirectory: this.workingDirectory,
+          attempt,
+          maxAttempts,
+          error: lastError.message,
+        });
+        this.state = 'cold';
+      }
+    }
+
+    if (!this.isClosingOrClosed()) {
+      this.state = 'broken';
+    }
+    throw lastError ?? new Error('Failed to initialize AGY ACP session.');
+  }
+
+  private async startProcessAndSession(
+    onActivity?: OnActivityCallback,
+    attempt = 1,
+  ): Promise<void> {
     this.emitActivity(onActivity, {
       phase: 'starting',
-      reason: 'starting agy ACP process',
+      reason: attempt > 1 ? `restarting agy ACP process (attempt ${attempt})` : 'starting agy ACP process',
       method: 'initialize',
     });
 
@@ -447,6 +518,7 @@ export class AgyAcpSession {
 
       logger.info('[AgyAcpSession] ACP initialized', {
         workingDirectory: this.workingDirectory,
+        attempt,
         protocolVersion: initResult?.protocolVersion,
         agentName: initResult?.agentInfo?.name,
         agentVersion: initResult?.agentInfo?.version,
@@ -468,18 +540,30 @@ export class AgyAcpSession {
         throw new Error('ACP session initialization did not return a sessionId.');
       }
 
-      this.availableModels = normalizeAvailableModels(sessionResult?.models?.availableModels);
+      this.availableModels = normalizeAcpModels(sessionResult?.models?.availableModels);
+      setCachedAgyAvailableModels(this.availableModels, this.commandOverride);
       this.currentModelId = normalizeOptionalString(sessionResult?.models?.currentModelId) ?? undefined;
 
       if (this.model && this.model !== this.currentModelId) {
-        await rpcClient.request(
-          'session/set_model',
-          {
-            sessionId,
-            modelId: this.model,
-          },
-          this.startupTimeoutMs,
-        );
+        if (this.availableModels.length > 0 && !this.availableModels.some((item) => item.modelId === this.model)) {
+          throw new AgyInvalidModelError(this.model);
+        }
+
+        try {
+          await rpcClient.request(
+            'session/set_model',
+            {
+              sessionId,
+              modelId: this.model,
+            },
+            this.startupTimeoutMs,
+          );
+        } catch (error) {
+          if (isAcpInvalidModelError(error)) {
+            throw new AgyInvalidModelError(this.model, asError(error, 'invalid model').message);
+          }
+          throw error;
+        }
         this.currentModelId = this.model;
       }
 
@@ -504,10 +588,9 @@ export class AgyAcpSession {
         threadId: sessionId,
       });
     } catch (error) {
-      const stderrTail = acpProcess.getStderrTail();
-      const wrapped = appendStderrTail(asError(error, 'Failed to initialize AGY ACP session.'), stderrTail);
-      await this.abortFailedStart(acpProcess, wrapped);
-      throw wrapped;
+      const normalizedError = normalizeStartupError(error, acpProcess.getStderrTail());
+      await this.abortFailedStart(acpProcess, normalizedError);
+      throw normalizedError;
     }
   }
 
@@ -529,6 +612,9 @@ export class AgyAcpSession {
         );
         return { result, resumed: true };
       } catch (error) {
+        if (isAcpAuthError(error)) {
+          throw new AgyAuthError();
+        }
         logger.warn('[AgyAcpSession] session/resume failed; falling back to session/new', {
           workingDirectory: this.workingDirectory,
           requestedResumeSessionId: this.resumeSessionId,
@@ -537,16 +623,23 @@ export class AgyAcpSession {
       }
     }
 
-    const result = await rpcClient.request<AcpNewSessionResult>(
-      'session/new',
-      {
-        cwd: this.workingDirectory,
-        mcpServers: [],
-        ...(sessionMeta ? { _meta: sessionMeta } : {}),
-      },
-      this.startupTimeoutMs,
-    );
-    return { result, resumed: false };
+    try {
+      const result = await rpcClient.request<AcpNewSessionResult>(
+        'session/new',
+        {
+          cwd: this.workingDirectory,
+          mcpServers: [],
+          ...(sessionMeta ? { _meta: sessionMeta } : {}),
+        },
+        this.startupTimeoutMs,
+      );
+      return { result, resumed: false };
+    } catch (error) {
+      if (isAcpAuthError(error)) {
+        throw new AgyAuthError();
+      }
+      throw error;
+    }
   }
 
   private async resolveSessionMeta(): Promise<AcpSessionMeta | undefined> {
@@ -621,6 +714,7 @@ export class AgyAcpSession {
     }
 
     if (kind === 'tool_call' || kind === 'tool_call_update') {
+      activeTurn.hadToolCalls = true;
       if (activeTurn.currentSegment.trim()) {
         activeTurn.hadToolActivitySinceLastText = true;
       }
@@ -652,10 +746,6 @@ export class AgyAcpSession {
   }
 
   private async abortFailedStart(acpProcess: AgyAcpProcess, error: Error): Promise<void> {
-    if (this.state !== 'closing' && this.state !== 'closed') {
-      this.state = 'broken';
-    }
-
     this.rpcClient?.closeAllPending(error);
     this.detachProcessListeners();
 
@@ -677,6 +767,23 @@ export class AgyAcpSession {
   private async performClose(): Promise<void> {
     const processToStop = this.acpProcess;
     const rpcToClose = this.rpcClient;
+    const sessionIdToClose = this.sessionId;
+
+    if (rpcToClose && sessionIdToClose) {
+      try {
+        await rpcToClose.request(
+          'session/close',
+          { sessionId: sessionIdToClose },
+          CLOSE_RPC_TIMEOUT_MS,
+        );
+      } catch (error) {
+        logger.debug('[AgyAcpSession] Best-effort session/close did not complete cleanly', {
+          workingDirectory: this.workingDirectory,
+          sessionId: sessionIdToClose,
+          error: asError(error, 'session/close failed').message,
+        });
+      }
+    }
 
     this.detachProcessListeners();
     this.acpProcess = null;
@@ -715,25 +822,16 @@ export class AgyAcpSession {
   }
 }
 
-function normalizeAvailableModels(models: AcpModelInfo[] | undefined): AgentModelOption[] {
-  if (!Array.isArray(models)) {
-    return [];
+function normalizeStartupError(error: unknown, stderrTail: string): Error {
+  if (error instanceof AgyAuthError || error instanceof AgyInvalidModelError) {
+    return error;
   }
 
-  const normalized: AgentModelOption[] = [];
-  for (const item of models) {
-    const modelId = normalizeOptionalString(item?.modelId);
-    if (!modelId) {
-      continue;
-    }
-    normalized.push({
-      modelId,
-      name: normalizeOptionalString(item?.name) ?? modelId,
-      description: normalizeOptionalString(item?.description) ?? undefined,
-    });
+  if (isAcpAuthError(error)) {
+    return new AgyAuthError();
   }
 
-  return normalized;
+  return appendStderrTail(asError(error, 'Failed to initialize AGY ACP session.'), stderrTail);
 }
 
 function buildPromptBlocks(text: string, imagePaths?: string[]): AcpPromptBlock[] {
@@ -741,21 +839,21 @@ function buildPromptBlocks(text: string, imagePaths?: string[]): AcpPromptBlock[
 
   for (const imagePath of imagePaths ?? []) {
     if (!existsSync(imagePath)) {
-      throw new Error(`图片文件不存在: ${imagePath}`);
+      throw new AgyInputValidationError(`图片文件不存在: ${imagePath}`);
     }
 
     const stat = statSync(imagePath);
     if (stat.size <= 0) {
-      throw new Error(`图片文件为空: ${imagePath}`);
+      throw new AgyInputValidationError(`图片文件为空: ${imagePath}`);
     }
     if (stat.size > MAX_IMAGE_BYTES) {
-      throw new Error(`图片文件超过 20MB 限制: ${imagePath}`);
+      throw new AgyInputValidationError(`图片文件超过 20MB 限制: ${imagePath}`);
     }
 
     const buffer = readFileSync(imagePath);
     const mimeType = resolveImageMimeType(imagePath, buffer);
     if (!mimeType) {
-      throw new Error(`不支持的图片格式: ${path.basename(imagePath)}`);
+      throw new AgyInputValidationError(`不支持的图片格式: ${path.basename(imagePath)}`);
     }
 
     blocks.push({

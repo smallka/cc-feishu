@@ -141,14 +141,16 @@ function buildCreateCwdMenu(input: string, target: string): Omit<MenuContext, 'e
   };
 }
 
-async function buildResumeMenu(chatId: string): Promise<MenuContext | null> {
-  const sessions = await chatManager.getRecentSessions(chatId, 9);
+async function buildResumeMenu(chatId: string): Promise<{ menu: MenuContext | null; emptyText: string }> {
+  const currentCwd = chatManager.getCurrentCwd(chatId);
+  const { sessions, total } = await chatManager.getSessionSnapshot(chatId, 9);
   if (sessions.length === 0) {
-    return null;
+    return {
+      menu: null,
+      emptyText: `工作目录: \`${currentCwd}\`\n\n暂无 session 记录`,
+    };
   }
 
-  const currentCwd = chatManager.getCurrentCwd(chatId);
-  const total = await chatManager.getSessionCount(chatId);
   const descriptionLines = [`工作目录: \`${currentCwd}\``];
   if (currentCwd === config.agent.workRoot) {
     descriptionLines.push('当前为默认目录，已显示所有目录最近会话。');
@@ -158,15 +160,18 @@ async function buildResumeMenu(chatId: string): Promise<MenuContext | null> {
   }
 
   return {
-    kind: 'resume',
-    title: `恢复会话（最近 ${sessions.length} 条）`,
-    description: descriptionLines.join('\n'),
-    items: sessions.map((session, index) => ({
-      index: index + 1,
-      label: formatSessionMenuLabel(session, currentCwd),
-      action: { type: 'resume_session', sessionId: session.sessionId, cwd: session.cwd },
-    })),
-    expiresAt: Date.now(),
+    menu: {
+      kind: 'resume',
+      title: `恢复会话（最近 ${sessions.length} 条）`,
+      description: descriptionLines.join('\n'),
+      items: sessions.map((session, index) => ({
+        index: index + 1,
+        label: formatSessionMenuLabel(session, currentCwd),
+        action: { type: 'resume_session', sessionId: session.sessionId, cwd: session.cwd },
+      })),
+      expiresAt: Date.now(),
+    },
+    emptyText: '',
   };
 }
 
@@ -219,7 +224,7 @@ function getConfiguredProviderModel(provider: AgentProvider): string | null {
 function buildAgentMenu(chatId: string): MenuContext {
   const currentProvider = chatManager.getProvider(chatId);
   const currentCapabilities = getProviderCapabilities(currentProvider);
-  const currentModel = getConfiguredProviderModel(currentProvider);
+  const currentModel = chatManager.getCurrentModel(chatId) ?? getConfiguredProviderModel(currentProvider);
   const currentLabel = currentModel
     ? `当前 agent: ${currentCapabilities.displayName}（模型: ${currentModel}）`
     : `当前 agent: ${currentCapabilities.displayName}`;
@@ -230,9 +235,11 @@ function buildAgentMenu(chatId: string): MenuContext {
     description: currentLabel,
     items: AGENT_PROVIDERS.map((provider, index) => {
       const capabilities = getProviderCapabilities(provider);
-      const model = getConfiguredProviderModel(provider);
+      const model = provider === currentProvider
+        ? (chatManager.getCurrentModel(chatId) ?? getConfiguredProviderModel(provider))
+        : getConfiguredProviderModel(provider);
       const suffix = provider === currentProvider
-        ? '（当前）'
+        ? (model ? `（当前，模型: ${model}）` : '（当前）')
         : model
           ? `（模型: ${model}）`
           : '';
@@ -247,7 +254,12 @@ function buildAgentMenu(chatId: string): MenuContext {
   };
 }
 
-function formatProviderSwitchMessage(provider: AgentProvider, result: { changed: boolean; cwd: string }, resumeSupported: boolean): string {
+function formatProviderSwitchMessage(
+  chatId: string,
+  provider: AgentProvider,
+  result: { changed: boolean; cwd: string },
+  resumeSupported: boolean,
+): string {
   const lines = result.changed
     ? [
       `已切换 agent: ${provider}`,
@@ -259,7 +271,9 @@ function formatProviderSwitchMessage(provider: AgentProvider, result: { changed:
       `工作目录: ${result.cwd}`,
     ];
 
-  const model = getConfiguredProviderModel(provider);
+  const model = result.changed
+    ? getConfiguredProviderModel(provider)
+    : (chatManager.getCurrentModel(chatId) ?? getConfiguredProviderModel(provider));
   if (model) {
     lines.splice(1, 0, `模型: ${model}`);
   }
@@ -329,14 +343,21 @@ async function executeMenuAction(chatId: string, action: MenuAction): Promise<vo
   const result = await chatManager.switchProvider(chatId, action.provider);
   await messageService.sendTextMessage(
     chatId,
-    formatProviderSwitchMessage(action.provider, result, chatManager.supportsSessionResume(chatId)),
+    formatProviderSwitchMessage(chatId, action.provider, result, chatManager.supportsSessionResume(chatId)),
   );
 }
 
 async function switchCwd(chatId: string, cwd: string): Promise<void> {
   await chatManager.switchCwd(chatId, cwd);
   if (chatManager.supportsSessionResume(chatId)) {
-    await messageService.sendCardMessage(chatId, await chatManager.listSessions(chatId));
+    try {
+      await messageService.sendCardMessage(chatId, await chatManager.listSessions(chatId));
+    } catch (error: any) {
+      await messageService.sendTextMessage(
+        chatId,
+        `已切换工作目录: ${cwd}\n获取历史会话失败: ${error?.message ?? String(error)}`,
+      );
+    }
   } else {
     await messageService.sendTextMessage(chatId, `已切换工作目录: ${cwd}`);
   }
@@ -500,13 +521,20 @@ export async function handleMessageCommand(
   }
 
   if (text === '/cd') {
-    const menu = await buildCwdMenu(chatId);
-    if (!menu) {
-      await messageService.sendTextMessage(chatId, '暂无 session 目录记录。\n用法: /cd <路径>\n使用 /cd . 切换到根目录');
-      return { kind: 'command' };
-    }
+    try {
+      const menu = await buildCwdMenu(chatId);
+      if (!menu) {
+        await messageService.sendTextMessage(chatId, '暂无 session 目录记录。\n用法: /cd <路径>\n使用 /cd . 切换到根目录');
+        return { kind: 'command' };
+      }
 
-    await sendMenu(chatId, menu);
+      await sendMenu(chatId, menu);
+    } catch (error: any) {
+      await messageService.sendTextMessage(
+        chatId,
+        `获取最近目录失败: ${error?.message ?? String(error)}\n你也可以直接使用 /cd <路径> 手动切换目录。`,
+      );
+    }
     return { kind: 'command' };
   }
 
@@ -546,13 +574,17 @@ export async function handleMessageCommand(
       return { kind: 'command' };
     }
 
-    const menu = await buildResumeMenu(chatId);
-    if (!menu) {
-      await messageService.sendCardMessage(chatId, await chatManager.listSessions(chatId));
-      return { kind: 'command' };
-    }
+    try {
+      const { menu, emptyText } = await buildResumeMenu(chatId);
+      if (!menu) {
+        await messageService.sendCardMessage(chatId, emptyText);
+        return { kind: 'command' };
+      }
 
-    await sendMenu(chatId, menu);
+      await sendMenu(chatId, menu);
+    } catch (error: any) {
+      await messageService.sendTextMessage(chatId, `获取会话列表失败: ${error?.message ?? String(error)}`);
+    }
     return { kind: 'command' };
   }
 
@@ -569,40 +601,51 @@ export async function handleMessageCommand(
 
     const input = text.slice(8).trim();
     if (!input) {
-      await messageService.sendCardMessage(chatId, await chatManager.listSessions(chatId));
+      try {
+        await messageService.sendCardMessage(chatId, await chatManager.listSessions(chatId));
+      } catch (error: any) {
+        await messageService.sendTextMessage(chatId, `获取会话列表失败: ${error?.message ?? String(error)}`);
+      }
       return { kind: 'command' };
     }
 
-    if (/^\d+$/.test(input)) {
-      const index = Number(input);
-      if (index < 1) {
-        await messageService.sendTextMessage(chatId, '编号必须大于 0。');
+    try {
+      if (/^\d+$/.test(input)) {
+        const index = Number(input);
+        if (index < 1) {
+          await messageService.sendTextMessage(chatId, '编号必须大于 0。');
+          return { kind: 'command' };
+        }
+
+        const { sessions, total } = await chatManager.getSessionSnapshot(chatId, Number.MAX_SAFE_INTEGER);
+        if (index > sessions.length) {
+          await messageService.sendTextMessage(
+            chatId,
+            `编号超出范围（共 ${total} 个 session）。\n使用 /resume 查看可用的 sessions。`,
+          );
+          return { kind: 'command' };
+        }
+
+        const target = sessions[index - 1];
+        const result = await resumeSessionTarget(chatId, {
+          sessionId: target.sessionId,
+          cwd: target.cwd,
+        });
+        await messageService.sendTextMessage(chatId, result);
         return { kind: 'command' };
       }
 
-      const target = await chatManager.resolveResumeTarget(chatId, index);
+      const target = await chatManager.resolveResumeTargetBySessionId(chatId, input);
       if (!target) {
-        const total = await chatManager.getSessionCount(chatId);
-        await messageService.sendTextMessage(
-          chatId,
-          `编号超出范围（共 ${total} 个 session）。\n使用 /resume 查看可用的 sessions。`,
-        );
+        await messageService.sendTextMessage(chatId, `会话不存在: ${input}\n使用 /resume 查看可用的 sessions`);
         return { kind: 'command' };
       }
 
       const result = await resumeSessionTarget(chatId, target);
       await messageService.sendTextMessage(chatId, result);
-      return { kind: 'command' };
+    } catch (error: any) {
+      await messageService.sendTextMessage(chatId, `恢复会话失败: ${error?.message ?? String(error)}`);
     }
-
-    const target = await chatManager.resolveResumeTargetBySessionId(chatId, input);
-    if (!target) {
-      await messageService.sendTextMessage(chatId, `会话不存在: ${input}\n使用 /resume 查看可用的 sessions`);
-      return { kind: 'command' };
-    }
-
-    const result = await resumeSessionTarget(chatId, target);
-    await messageService.sendTextMessage(chatId, result);
     return { kind: 'command' };
   }
 

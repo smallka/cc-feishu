@@ -95,6 +95,7 @@ export interface AcpNewSessionResult {
 
 export interface AcpSessionListParams {
   cwd?: string;
+  cursor?: string;
 }
 
 export interface AcpSessionListItem {
@@ -106,6 +107,7 @@ export interface AcpSessionListItem {
 
 export interface AcpSessionListResult {
   sessions?: AcpSessionListItem[];
+  nextCursor?: string;
 }
 
 export interface AcpTextContentBlock {

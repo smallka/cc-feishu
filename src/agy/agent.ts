@@ -12,11 +12,48 @@ import { resolveAgyLaunchConfig } from './launch';
 import {
   AgyAcpSession,
   AgyConcurrentTurnError,
+  AgyInputValidationError,
+  AgySendMessageResult,
   AgyTurnAbortedError,
 } from './session';
 import { resolveAgySystemInstructions } from './system-instructions';
 
 let agentCounter = 0;
+
+export function formatAgyTurnResponse(result: Pick<AgySendMessageResult, 'text' | 'stopReason' | 'hadToolCalls'>): string {
+  const trimmedText = result.text.trim();
+  const stopReason = result.stopReason?.trim() || 'end_turn';
+
+  if (stopReason === 'end_turn') {
+    if (trimmedText) {
+      return result.text;
+    }
+
+    return result.hadToolCalls
+      ? '已完成处理（本轮仅执行了工具调用，未输出额外文本）。'
+      : '已完成处理，但模型未返回文本内容。';
+  }
+
+  const stopNotice = describeAbnormalStopReason(stopReason);
+  if (trimmedText) {
+    return `${result.text}\n\n（注意：${stopNotice}。）`;
+  }
+
+  return `${stopNotice}，未返回正文内容。`;
+}
+
+function describeAbnormalStopReason(stopReason: string): string {
+  switch (stopReason) {
+    case 'max_tokens':
+      return '本轮因达到输出长度上限（max_tokens）而停止';
+    case 'max_turn_requests':
+      return '本轮因达到单轮最大工具调用步数上限（max_turn_requests）而停止';
+    case 'refusal':
+      return '本轮请求被模型拒绝（refusal）';
+    default:
+      return `本轮未正常结束（stopReason=${stopReason}）`;
+  }
+}
 
 export class AgyAgent implements ChatAgent {
   private readonly agentId: string;
@@ -79,17 +116,17 @@ export class AgyAgent implements ChatAgent {
         imagePaths: options?.imagePaths,
       });
       this.initialized = true;
+      const responseText = formatAgyTurnResponse(result);
       logger.info('[AgyAgent] Received response', {
         chatId: this.chatId,
         agentId: this.agentId,
         sessionId: result.sessionId,
         stopReason: result.stopReason,
-        textLength: result.text.length,
-        responseText: result.text,
+        hadToolCalls: result.hadToolCalls,
+        textLength: responseText.length,
+        responseText,
       });
-      if (result.text) {
-        this.onResponseCallback?.(result.text);
-      }
+      this.onResponseCallback?.(responseText);
       if (options?.onComplete) {
         await options.onComplete();
       }
@@ -101,6 +138,26 @@ export class AgyAgent implements ChatAgent {
           sessionId: this.getSessionId(),
         });
         return;
+      }
+
+      if (error instanceof AgyInputValidationError) {
+        logger.warn('[AgyAgent] Input validation failed; preserving active session', {
+          chatId: this.chatId,
+          agentId: this.agentId,
+          sessionId: this.getSessionId(),
+          error: error.message,
+        });
+        if (this.onErrorCallback) {
+          try {
+            this.onErrorCallback(error);
+          } catch (callbackError) {
+            logger.error('[AgyAgent] Error in onError callback', {
+              agentId: this.agentId,
+              error: callbackError,
+            });
+          }
+        }
+        throw error;
       }
 
       if (error instanceof AgyConcurrentTurnError) {

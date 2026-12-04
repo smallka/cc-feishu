@@ -1,10 +1,12 @@
-import { mkdir } from 'node:fs/promises';
+import { mkdir, readdir, stat, unlink } from 'node:fs/promises';
 import path from 'node:path';
 
 import feishuClient from '../bot/client';
 import logger from '../utils/logger';
 
 const FEISHU_MEDIA_DIR = path.resolve(process.cwd(), 'tmp', 'feishu-media');
+const DEFAULT_MEDIA_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const DEFAULT_MEDIA_MAX_FILES = 200;
 const INLINE_CODE_WRAPPED_URL_RE = /(^|[^`])`(https?:\/\/[^\s`]+)`(?=($|[^\w/=&?#%.-]))/g;
 
 class MessageService {
@@ -104,6 +106,10 @@ class MessageService {
       filePath,
     });
 
+    void cleanupExpiredMediaFiles(FEISHU_MEDIA_DIR).catch((cleanupError) => {
+      logger.warn('Failed to clean up expired media files', { error: cleanupError });
+    });
+
     return filePath;
   }
 
@@ -119,6 +125,10 @@ class MessageService {
       fileKey,
       fileName,
       filePath,
+    });
+
+    void cleanupExpiredMediaFiles(FEISHU_MEDIA_DIR).catch((cleanupError) => {
+      logger.warn('Failed to clean up expired media files', { error: cleanupError });
     });
 
     return filePath;
@@ -211,6 +221,72 @@ function sanitizeBaseName(fileName?: string): string {
   const baseName = path.basename(fileName ?? '', path.extname(fileName ?? '')).trim();
   const sanitized = baseName.replace(/[<>:"/\\|?*\u0000-\u001F]/g, '_').replace(/\s+/g, '_');
   return sanitized || 'file';
+}
+
+export interface MediaCleanupOptions {
+  maxAgeMs?: number;
+  maxFiles?: number;
+  nowMs?: number;
+}
+
+export async function cleanupExpiredMediaFiles(
+  mediaDir = FEISHU_MEDIA_DIR,
+  options: MediaCleanupOptions = {},
+): Promise<number> {
+  const maxAgeMs = options.maxAgeMs ?? DEFAULT_MEDIA_MAX_AGE_MS;
+  const maxFiles = options.maxFiles ?? DEFAULT_MEDIA_MAX_FILES;
+  const nowMs = options.nowMs ?? Date.now();
+
+  let entries: string[];
+  try {
+    entries = await readdir(mediaDir);
+  } catch {
+    return 0;
+  }
+
+  const fileStats: Array<{ filePath: string; mtimeMs: number }> = [];
+  for (const entry of entries) {
+    const filePath = path.join(mediaDir, entry);
+    try {
+      const fileStat = await stat(filePath);
+      if (fileStat.isFile()) {
+        fileStats.push({ filePath, mtimeMs: fileStat.mtimeMs });
+      }
+    } catch {
+      // ignore files removed concurrently
+    }
+  }
+
+  const filesToDelete = new Set<string>();
+  const retained: Array<{ filePath: string; mtimeMs: number }> = [];
+
+  for (const item of fileStats) {
+    if (maxAgeMs > 0 && nowMs - item.mtimeMs > maxAgeMs) {
+      filesToDelete.add(item.filePath);
+    } else {
+      retained.push(item);
+    }
+  }
+
+  if (maxFiles >= 0 && retained.length > maxFiles) {
+    retained.sort((a, b) => a.mtimeMs - b.mtimeMs);
+    const overflow = retained.length - maxFiles;
+    for (let index = 0; index < overflow; index += 1) {
+      filesToDelete.add(retained[index].filePath);
+    }
+  }
+
+  let deletedCount = 0;
+  for (const filePath of filesToDelete) {
+    try {
+      await unlink(filePath);
+      deletedCount += 1;
+    } catch {
+      // ignore unlink failures
+    }
+  }
+
+  return deletedCount;
 }
 
 export default new MessageService();

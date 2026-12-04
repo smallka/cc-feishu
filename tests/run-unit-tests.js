@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 
-const { readdirSync } = require('node:fs');
+const { mkdtempSync, readdirSync, rmSync } = require('node:fs');
 const { spawnSync } = require('node:child_process');
+const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 
 const testsDir = __dirname;
@@ -18,15 +19,29 @@ for (const file of testFiles) {
   const testPath = join(testsDir, file);
   console.log(`\n> ${file}`);
 
-  const result = spawnSync(
-    process.execPath,
-    ['-r', 'ts-node/register', testPath],
-    {
-      cwd: join(testsDir, '..'),
-      env: process.env,
-      stdio: 'inherit',
-    },
-  );
+  const env = { ...process.env };
+  let tempBindingsDir = null;
+  if (file !== 'config.test.ts' && !env.CHAT_BINDINGS_FILE) {
+    tempBindingsDir = mkdtempSync(join(tmpdir(), 'cc-feishu-unit-bindings-'));
+    env.CHAT_BINDINGS_FILE = join(tempBindingsDir, 'chat-bindings.json');
+  }
+
+  let result;
+  try {
+    result = spawnSync(
+      process.execPath,
+      ['-r', 'ts-node/register', testPath],
+      {
+        cwd: join(testsDir, '..'),
+        env,
+        stdio: 'inherit',
+      },
+    );
+  } finally {
+    if (tempBindingsDir) {
+      rmSync(tempBindingsDir, { recursive: true, force: true });
+    }
+  }
 
   if (result.status !== 0) {
     process.exit(result.status ?? 1);

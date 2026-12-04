@@ -9,8 +9,15 @@ process.env.FEISHU_APP_SECRET = process.env.FEISHU_APP_SECRET || 'test-app-secre
 
 const {
   AgyAcpSession,
+  AgyInputValidationError,
+  AgyInvalidModelError,
   AgyTurnAbortedError,
 } = require('../src/agy/session') as typeof import('../src/agy/session');
+const {
+  clearAgyModelCatalogCache,
+  queryAgyModelsViaEphemeralProcess,
+  queryAgySessionsViaEphemeralProcess,
+} = require('../src/agy/session-history') as typeof import('../src/agy/session-history');
 const { resolveAgyLaunchConfig } = require('../src/agy/launch') as typeof import('../src/agy/launch');
 
 const TINY_PNG_BUFFER = Buffer.from(
@@ -64,10 +71,8 @@ function extractLastUserText(body: unknown): string | null {
     if (item?.role === 'user' && Array.isArray(item.parts)) {
       const texts = item.parts.map((part) => part?.text).filter((text): text is string => Boolean(text));
       const joined = texts.join('\n');
-      if (joined.includes('<USER_REQUEST>') || texts.length > 0) {
-        if (joined.includes('<USER_REQUEST>')) {
-          return joined;
-        }
+      if (joined.includes('<USER_REQUEST>')) {
+        return joined;
       }
     }
   }
@@ -182,7 +187,9 @@ async function main(): Promise<void> {
   const workingDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-feishu-agy-smoke-'));
   const isolatedHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-feishu-agy-home-'));
   const imagePath = path.join(workingDirectory, 'probe.png');
+  const invalidImagePath = path.join(workingDirectory, 'bad.bmp');
   fs.writeFileSync(imagePath, TINY_PNG_BUFFER);
+  fs.writeFileSync(invalidImagePath, 'BM-not-supported');
 
   const launchConfig = resolveAgyLaunchConfig();
   const smokeEnv: NodeJS.ProcessEnv = {
@@ -192,18 +199,36 @@ async function main(): Promise<void> {
     GOOGLE_GEMINI_BASE_URL: gateway.baseUrl,
   };
 
-  const session1 = new AgyAcpSession({
-    workingDirectory,
-    model: 'gemini-4-hydrogen-medium',
-    commandOverride: launchConfig.executablePath,
-    authMethodId: 'gemini-api-key',
-    systemInstructions: 'FEISHU_SMOKE_SYS_MARKER: User is interacting via Feishu Bot.',
-    env: smokeEnv,
-  });
-
+  let session1: InstanceType<typeof AgyAcpSession> | null = null;
   let session2: InstanceType<typeof AgyAcpSession> | null = null;
 
   try {
+    // 0. Ephemeral cold /model query returns model catalog and leaves ZERO ghost sessions
+    clearAgyModelCatalogCache();
+    const coldModels = await queryAgyModelsViaEphemeralProcess({
+      cwd: workingDirectory,
+      commandOverride: launchConfig.executablePath,
+      authMethodId: 'gemini-api-key',
+      env: smokeEnv,
+    });
+    assert.ok(coldModels.length > 0, 'expected cold ephemeral model query to return models');
+    const sessionsBeforeChat = await queryAgySessionsViaEphemeralProcess({
+      cwd: workingDirectory,
+      commandOverride: launchConfig.executablePath,
+      authMethodId: 'gemini-api-key',
+      env: smokeEnv,
+    });
+    assert.equal(sessionsBeforeChat.length, 0, 'cold model query must leave zero ghost sessions');
+
+    session1 = new AgyAcpSession({
+      workingDirectory,
+      model: 'gemini-4-hydrogen-medium',
+      commandOverride: launchConfig.executablePath,
+      authMethodId: 'gemini-api-key',
+      systemInstructions: 'FEISHU_SMOKE_SYS_MARKER: User is interacting via Feishu Bot.',
+      env: smokeEnv,
+    });
+
     // 1. Turn 1 with image + systemPrompt.append
     const turn1Activities: string[] = [];
     const turn1 = await session1.sendMessage('SMOKE_TURN_1', {
@@ -223,9 +248,21 @@ async function main(): Promise<void> {
       'expected upstream request to include appended system instructions and inline image',
     );
 
-    // 2. Dynamic model catalog & runtime session/set_model
+    // 1b. Unsupported image format fails validation WITHOUT breaking the live ACP session
+    await assert.rejects(
+      session1.sendMessage('SMOKE_BAD_IMAGE', { imagePaths: [invalidImagePath] }),
+      (error: unknown) => error instanceof AgyInputValidationError,
+    );
+    assert.equal(session1.isAlive(), true, 'bad image must keep live ACP session intact');
+
+    // 2. Dynamic model catalog, invalid model guard, & runtime session/set_model
     const models = await session1.getAvailableModels();
     assert.ok(models.length > 0, 'expected non-empty availableModels');
+    await assert.rejects(
+      session1.setModel('non-existent-model-xyz'),
+      (error: unknown) => error instanceof AgyInvalidModelError,
+    );
+    assert.equal(session1.isAlive(), true, 'invalid setModel must keep live ACP session intact');
     const targetModel = models.find((m) => m.modelId !== 'gemini-4-hydrogen-medium')?.modelId;
     assert.ok(targetModel, 'expected an alternate modelId to switch to');
     await session1.setModel(targetModel);
@@ -243,7 +280,7 @@ async function main(): Promise<void> {
     const cancelTurnPromise = session1.sendMessage('SMOKE_CANCEL', {
       onActivity: (event) => {
         if (!cancelSent && event?.phase === 'turn_running' && event.reason === 'agent_message_chunk') {
-          cancelSent = session1.interrupt();
+          cancelSent = session1?.interrupt() ?? false;
         }
       },
     });
@@ -287,7 +324,10 @@ async function main(): Promise<void> {
 
     console.log(`agy-acp-smoke.ts passed via ${launchConfig.executablePath} (sessionId=${turn1.sessionId}, models=${models.length})`);
   } finally {
-    await session1.close();
+    clearAgyModelCatalogCache();
+    if (session1) {
+      await session1.close();
+    }
     if (session2) {
       await session2.close();
     }

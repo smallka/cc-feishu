@@ -5,11 +5,15 @@ import { getProviderCapabilities } from '../agent/provider-capabilities';
 import type { AgentProvider } from '../config';
 import type { AgentModelOption, ChatAgent, SendMessageOptions } from '../agent/types';
 import type { DirectorySummary, SessionSummary, SessionTarget } from '../agent/session-history';
+import { AgyInvalidModelError } from '../agy/errors';
 import {
+  fetchAgyAvailableModels,
   fetchAgySessions,
+  getAgyAllSessions,
   getAgyRecentDirectories,
   getAgySessionList,
   getAgyValidSessions,
+  getCachedAgyAvailableModels,
 } from '../agy/session-history';
 import {
   getRecentDirectories as getClaudeRecentDirectories,
@@ -40,10 +44,16 @@ interface ChatData {
   idleReclaimedAt?: number;
 }
 
+export interface SessionSnapshot {
+  sessions: SessionSummary[];
+  total: number;
+}
+
 type AgentFactory = (options: CreateAgentOptions) => ChatAgent;
 type TimeoutHandle = ReturnType<typeof setTimeout>;
 type SessionDecisionNotifier = (chatId: string, text: string) => Promise<void>;
 type AgySessionListProvider = (cwd?: string, activeAgent?: ChatAgent) => Promise<SessionSummary[]>;
+type AgyModelListProvider = (cwd: string, activeAgent?: ChatAgent) => Promise<AgentModelOption[]>;
 
 interface ChatManagerOptions {
   bindingStore?: ChatBindingStore;
@@ -57,6 +67,7 @@ interface ChatManagerOptions {
   sessionDayCutoffHour?: number;
   sessionDecisionNotifier?: SessionDecisionNotifier;
   agySessionListProvider?: AgySessionListProvider;
+  agyModelListProvider?: AgyModelListProvider;
 }
 
 function formatDuration(seconds: number): string {
@@ -94,6 +105,7 @@ export class ChatManager {
   private readonly sessionDayCutoffHour: number;
   private readonly sessionDecisionNotifier: SessionDecisionNotifier;
   private readonly agySessionListProvider: AgySessionListProvider;
+  private readonly agyModelListProvider: AgyModelListProvider;
   private readonly idleTimers = new Map<string, TimeoutHandle>();
 
   constructor(options: ChatManagerOptions = {}) {
@@ -109,6 +121,7 @@ export class ChatManager {
     this.sessionDecisionNotifier = options.sessionDecisionNotifier
       ?? ((chatId, text) => messageService.sendTextMessage(chatId, text));
     this.agySessionListProvider = options.agySessionListProvider ?? fetchAgySessions;
+    this.agyModelListProvider = options.agyModelListProvider ?? fetchAgyAvailableModels;
     this.startTime = this.now();
   }
 
@@ -148,7 +161,7 @@ export class ChatManager {
       return activeModel;
     }
 
-    const data = this.chats.get(chatId);
+    const data = this.getHydratedChatData(chatId);
     if (data?.modelOverride) {
       return data.modelOverride;
     }
@@ -161,20 +174,23 @@ export class ChatManager {
       return [];
     }
 
-    const agent = this.getOrCreateAgent(chatId);
-    if (typeof agent.getAvailableModels !== 'function') {
-      return [];
+    const provider = this.getChatProvider(chatId);
+    const existingAgent = this.agents.get(chatId);
+    if (
+      existingAgent?.isAlive()
+      && existingAgent.isInitialized()
+      && typeof existingAgent.getAvailableModels === 'function'
+    ) {
+      const models = await existingAgent.getAvailableModels();
+      this.scheduleIdleReclaim(chatId, existingAgent);
+      return models;
     }
 
-    try {
-      const models = await agent.getAvailableModels();
-      this.touchChat(chatId, agent);
-      this.scheduleIdleReclaim(chatId, agent);
-      return models;
-    } catch (error) {
-      await this.destroyAgent(chatId, 'querying available models failed');
-      throw error;
+    if (provider === 'agy') {
+      return this.agyModelListProvider(this.getChatCwd(chatId), undefined);
     }
+
+    return [];
   }
 
   async switchModel(
@@ -191,18 +207,27 @@ export class ChatManager {
       throw new Error(`当前 provider (${provider}) 暂不支持 /model 动态切换。`);
     }
 
-    const previousModel = this.getCurrentModel(chatId);
-    const data = this.chats.get(chatId);
-    const cwd = data?.cwd ?? this.getStoredCwd(chatId) ?? this.defaultCwd;
     const agent = this.agents.get(chatId);
+    if (agent?.isRunning?.()) {
+      throw new Error('当前有任务正在执行，请等待任务完成或先 /stop 后再切换模型。');
+    }
+
+    const previousModel = this.getCurrentModel(chatId);
+    const data = this.getHydratedChatData(chatId);
+    const cwd = data?.cwd ?? this.getStoredCwd(chatId) ?? this.defaultCwd;
     let appliedImmediately = false;
 
     if (agent?.isAlive() && typeof agent.setModel === 'function') {
       await agent.setModel(normalizedModel);
       appliedImmediately = true;
+    } else if (provider === 'agy') {
+      const cachedModels = getCachedAgyAvailableModels();
+      if (cachedModels && cachedModels.length > 0 && !cachedModels.some(item => item.modelId === normalizedModel)) {
+        throw new AgyInvalidModelError(normalizedModel);
+      }
     }
 
-    this.chats.set(chatId, {
+    this.saveChatData(chatId, {
       ...data,
       cwd,
       provider,
@@ -210,7 +235,7 @@ export class ChatManager {
       modelOverride: normalizedModel,
       implicitResumeAllowed: data?.implicitResumeAllowed ?? true,
       sessionNotified: data?.sessionNotified ?? false,
-      lastActiveAt: this.now(),
+      lastActiveAt: data?.lastActiveAt,
     });
 
     if (agent?.isAlive()) {
@@ -249,6 +274,11 @@ export class ChatManager {
     });
     try {
       await agent.sendMessage(text, options);
+    } catch (error) {
+      if (error instanceof AgyInvalidModelError) {
+        this.clearModelOverride(chatId, error.modelId);
+      }
+      throw error;
     } finally {
       this.touchChat(chatId, agent);
       this.scheduleIdleReclaim(chatId, agent);
@@ -279,7 +309,7 @@ export class ChatManager {
   }
 
   async switchCwd(chatId: string, newCwd: string): Promise<void> {
-    const data = this.chats.get(chatId);
+    const data = this.getHydratedChatData(chatId);
     const currentBindingCwd = this.getStoredCwd(chatId);
     const currentCwd = data?.cwd ?? currentBindingCwd ?? this.defaultCwd;
     const provider = data?.provider ?? this.defaultProvider;
@@ -290,7 +320,7 @@ export class ChatManager {
 
     await this.destroyAgent(chatId, 'switching cwd');
     this.bindingStore.set(chatId, newCwd);
-    this.chats.set(chatId, {
+    this.saveChatData(chatId, {
       cwd: newCwd,
       provider,
       sessionId: undefined,
@@ -303,7 +333,7 @@ export class ChatManager {
   }
 
   async switchProvider(chatId: string, provider: AgentProvider): Promise<{ changed: boolean; cwd: string }> {
-    const data = this.chats.get(chatId);
+    const data = this.getHydratedChatData(chatId);
     const currentProvider = data?.provider ?? this.defaultProvider;
     const cwd = data?.cwd ?? this.getStoredCwd(chatId) ?? this.defaultCwd;
 
@@ -313,7 +343,7 @@ export class ChatManager {
     }
 
     await this.destroyAgent(chatId, 'switching provider');
-    this.chats.set(chatId, {
+    this.saveChatData(chatId, {
       cwd,
       provider,
       sessionId: undefined,
@@ -332,12 +362,12 @@ export class ChatManager {
   }
 
   async reset(chatId: string): Promise<string> {
-    const previousData = this.chats.get(chatId);
+    const previousData = this.getHydratedChatData(chatId);
     await this.destroyAgent(chatId, 'reset');
 
     const cwd = this.getChatCwd(chatId);
     const provider = this.getChatProvider(chatId);
-    this.chats.set(chatId, {
+    this.saveChatData(chatId, {
       cwd,
       provider,
       sessionId: undefined,
@@ -352,7 +382,7 @@ export class ChatManager {
 
   getSessionInfo(chatId: string): string {
     const agent = this.agents.get(chatId);
-    const data = this.chats.get(chatId);
+    const data = this.getHydratedChatData(chatId);
     const provider = data?.provider ?? this.defaultProvider;
     const model = this.getCurrentModel(chatId);
 
@@ -398,6 +428,18 @@ export class ChatManager {
     return lines.join('\n');
   }
 
+  async getSessionSnapshot(chatId: string, limit = 9): Promise<SessionSnapshot> {
+    if (!this.supportsSessionResume(chatId)) {
+      return { sessions: [], total: 0 };
+    }
+
+    const allSessions = await this.getAllSessionsForChat(chatId);
+    return {
+      sessions: allSessions.slice(0, limit),
+      total: allSessions.length,
+    };
+  }
+
   async listSessions(chatId: string): Promise<string> {
     const provider = this.getChatProvider(chatId);
     if (!this.supportsSessionResume(chatId)) {
@@ -410,10 +452,9 @@ export class ChatManager {
       ].join('\n');
     }
 
-    const chatData = this.chats.get(chatId);
+    const chatData = this.getHydratedChatData(chatId);
     const cwd = this.getChatCwd(chatId);
-    const sessions = await this.getValidSessionsForChat(chatId);
-    const totalSessions = await this.getSessionCount(chatId);
+    const { sessions, total: totalSessions } = await this.getSessionSnapshot(chatId, 9);
 
     if (sessions.length === 0) {
       return `工作目录: \`${cwd}\`\n\n暂无 session 记录`;
@@ -508,9 +549,9 @@ export class ChatManager {
       return `会话不存在: ${sessionId}\n使用 /resume 查看可用的 sessions`;
     }
 
-    const previousData = this.chats.get(chatId);
+    const previousData = this.getHydratedChatData(chatId);
     await this.destroyAgent(chatId, 'resuming session');
-    this.chats.set(chatId, {
+    this.saveChatData(chatId, {
       cwd: target.cwd,
       provider,
       sessionId: target.sessionId,
@@ -624,7 +665,7 @@ export class ChatManager {
       this.agents.delete(chatId);
     }
 
-    const data = this.chats.get(chatId);
+    const data = this.getHydratedChatData(chatId);
     const cwd = data?.cwd ?? this.getStoredCwd(chatId) ?? this.defaultCwd;
     const storedSessionId = data?.sessionId;
     const resumeSessionId = this.supportsSessionResume(chatId) && storedSessionId && data?.implicitResumeAllowed !== false
@@ -670,7 +711,7 @@ export class ChatManager {
           }
         }
 
-        this.chats.set(chatId, {
+        this.saveChatData(chatId, {
           ...currentData,
           sessionNotified: true,
           sessionId: actualSessionId,
@@ -691,13 +732,21 @@ export class ChatManager {
 
     agent.onError((error) => {
       logger.error('[ChatManager] Agent error', { chatId, provider, error: error.message });
+      if (error instanceof AgyInvalidModelError) {
+        this.clearModelOverride(chatId, error.modelId);
+        messageService.sendTextMessage(
+          chatId,
+          `错误: ${error.message}\n已自动清除该失效模型预设，下次发送消息将恢复默认模型。`,
+        ).catch(() => {});
+        return;
+      }
       messageService.sendTextMessage(chatId, `错误: ${error.message}`).catch(() => {});
     });
 
-    this.chats.set(chatId, {
+    this.saveChatData(chatId, {
       cwd,
       provider,
-      sessionId: agent.getSessionId(),
+      sessionId: agent.getSessionId() ?? resumeSessionId,
       modelOverride: data?.modelOverride,
       implicitResumeAllowed: true,
       sessionNotified: false,
@@ -706,16 +755,115 @@ export class ChatManager {
     return agent;
   }
 
+  private getHydratedChatData(chatId: string): ChatData | undefined {
+    const existing = this.chats.get(chatId);
+    if (existing) {
+      return existing;
+    }
+
+    if (typeof this.bindingStore.getChatState !== 'function') {
+      return undefined;
+    }
+
+    let persisted = null;
+    try {
+      persisted = this.bindingStore.getChatState(chatId);
+    } catch (error: any) {
+      logger.warn('[ChatManager] Failed to load persisted chat state', {
+        chatId,
+        error: error?.message ?? String(error),
+      });
+      return undefined;
+    }
+
+    if (!persisted) {
+      return undefined;
+    }
+
+    const hydrated: ChatData = {
+      cwd: this.getStoredCwd(chatId) ?? this.defaultCwd,
+      provider: persisted.provider ?? this.defaultProvider,
+      sessionId: persisted.sessionId,
+      modelOverride: persisted.modelOverride,
+      implicitResumeAllowed: true,
+      sessionNotified: false,
+      lastActiveAt: persisted.lastActiveAt,
+    };
+    this.chats.set(chatId, hydrated);
+    return hydrated;
+  }
+
+  private saveChatData(chatId: string, data: ChatData): void {
+    this.chats.set(chatId, data);
+
+    if (typeof this.bindingStore.setChatState !== 'function') {
+      return;
+    }
+
+    try {
+      this.bindingStore.setChatState(chatId, {
+        provider: data.provider,
+        modelOverride: data.modelOverride,
+        sessionId: data.sessionId,
+        lastActiveAt: data.lastActiveAt,
+      });
+    } catch (error: any) {
+      logger.warn('[ChatManager] Failed to persist chat state', {
+        chatId,
+        error: error?.message ?? String(error),
+      });
+    }
+  }
+
+  private clearModelOverride(chatId: string, invalidModelId?: string): void {
+    const data = this.getHydratedChatData(chatId);
+    if (!data?.modelOverride) {
+      return;
+    }
+
+    if (invalidModelId && data.modelOverride !== invalidModelId) {
+      return;
+    }
+
+    this.saveChatData(chatId, {
+      ...data,
+      modelOverride: undefined,
+    });
+    logger.warn('[ChatManager] Cleared invalid modelOverride', {
+      chatId,
+      clearedModelId: data.modelOverride,
+    });
+  }
+
   private getChatCwd(chatId: string): string {
-    return this.chats.get(chatId)?.cwd ?? this.getStoredCwd(chatId) ?? this.defaultCwd;
+    return this.getHydratedChatData(chatId)?.cwd ?? this.getStoredCwd(chatId) ?? this.defaultCwd;
   }
 
   private getChatProvider(chatId: string): AgentProvider {
-    return this.chats.get(chatId)?.provider ?? this.defaultProvider;
+    return this.getHydratedChatData(chatId)?.provider ?? this.defaultProvider;
   }
 
   private getStoredCwd(chatId: string): string | null {
     return this.bindingStore.get(chatId)?.cwd ?? null;
+  }
+
+  private async getAllSessionsForChat(chatId: string): Promise<SessionSummary[]> {
+    const cwd = this.getChatCwd(chatId);
+    switch (this.getChatProvider(chatId)) {
+      case 'codex':
+        return getCodexValidSessions(cwd, this.defaultCwd, Number.MAX_SAFE_INTEGER);
+      case 'claude':
+        return getClaudeValidSessions(cwd, this.defaultCwd, Number.POSITIVE_INFINITY);
+      case 'agy':
+        return getAgyAllSessions(
+          cwd,
+          this.defaultCwd,
+          this.agents.get(chatId),
+          this.agySessionListProvider,
+        );
+      default:
+        return [];
+    }
   }
 
   private async getValidSessionsForChat(chatId: string, limit = 9): Promise<SessionSummary[]> {
@@ -810,7 +958,7 @@ export class ChatManager {
   }
 
   private async applySessionDecision(chatId: string, text: string): Promise<SessionDecision> {
-    const currentData = this.chats.get(chatId);
+    const currentData = this.getHydratedChatData(chatId);
     const currentAgent = this.agents.get(chatId);
     const hasKnownSession = !!currentAgent?.isAlive()
       || (this.supportsSessionResume(chatId) && !!currentData?.sessionId);
@@ -828,7 +976,7 @@ export class ChatManager {
     if (decision.mode === 'new') {
       await this.prepareNewSession(chatId, currentData);
     } else if (decision.reason === 'explicit_continue' && currentData?.implicitResumeAllowed === false) {
-      this.chats.set(chatId, {
+      this.saveChatData(chatId, {
         ...currentData,
         implicitResumeAllowed: true,
       });
@@ -845,7 +993,7 @@ export class ChatManager {
     const cwd = latestData?.cwd ?? this.getStoredCwd(chatId) ?? this.defaultCwd;
     const provider = latestData?.provider ?? this.defaultProvider;
 
-    this.chats.set(chatId, {
+    this.saveChatData(chatId, {
       ...latestData,
       cwd,
       provider,
@@ -875,12 +1023,12 @@ export class ChatManager {
   }
 
   private touchChat(chatId: string, agent: ChatAgent): void {
-    const currentData = this.chats.get(chatId);
+    const currentData = this.getHydratedChatData(chatId);
     const cwd = currentData?.cwd ?? agent.getCwd();
     const provider = currentData?.provider ?? this.getChatProvider(chatId);
     const sessionId = agent.getSessionId() ?? currentData?.sessionId;
 
-    this.chats.set(chatId, {
+    this.saveChatData(chatId, {
       ...currentData,
       cwd,
       provider,
@@ -963,7 +1111,7 @@ export class ChatManager {
 
     this.agents.delete(chatId);
     if (currentData) {
-      this.chats.set(chatId, {
+      this.saveChatData(chatId, {
         ...currentData,
         sessionId,
         implicitResumeAllowed: false,

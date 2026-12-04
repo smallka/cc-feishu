@@ -8,7 +8,10 @@ process.env.FEISHU_APP_SECRET = process.env.FEISHU_APP_SECRET || 'test-app-secre
 
 const {
   AgyAcpSession,
+  AgyAuthError,
   AgyConcurrentTurnError,
+  AgyInputValidationError,
+  AgyInvalidModelError,
   AgyTurnAbortedError,
 } = require('../src/agy/session') as typeof import('../src/agy/session');
 
@@ -18,7 +21,7 @@ const TINY_PNG_BUFFER = Buffer.from(
 );
 
 async function main(): Promise<void> {
-  // 1. Streaming concatenation, _meta.reset retry handling, tool call segment split, and activity events
+  // 1. Streaming concatenation, _meta.reset retry handling, tool call segment split, hadToolCalls, and activity events
   {
     const session = new AgyAcpSession({ workingDirectory: '/tmp/repo' });
     const activities: Array<{ phase: string; reason: string; method?: string }> = [];
@@ -53,6 +56,10 @@ async function main(): Promise<void> {
     await assert.rejects(
       session.sendMessage('concurrent call'),
       (error: unknown) => error instanceof AgyConcurrentTurnError,
+    );
+    await assert.rejects(
+      session.setModel('gemini-4-neon-high'),
+      /当前有任务正在执行/,
     );
 
     (session as any).handleRpcNotification('session/update', {
@@ -98,6 +105,7 @@ async function main(): Promise<void> {
 
     assert.equal(result.sessionId, 'sess-1');
     assert.equal(result.stopReason, 'end_turn');
+    assert.equal(result.hadToolCalls, true);
     assert.equal(result.text, 'Checking files\n\nFound 3 files.');
     assert.equal(session.isRunning(), false);
     assert.equal(session.isAlive(), true);
@@ -106,7 +114,7 @@ async function main(): Promise<void> {
     assert.ok(activities.some((a) => a.phase === 'turn_finishing'));
   }
 
-  // 2. Image content blocks (extension & magic-byte MIME detection + invalid format guard)
+  // 2. Image content blocks & validation errors MUST keep healthy session alive
   {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-feishu-agy-img-'));
     try {
@@ -131,6 +139,13 @@ async function main(): Promise<void> {
         notify() {},
       };
 
+      await assert.rejects(
+        session.sendMessage('bad image', { imagePaths: [badFilePath] }),
+        (error: unknown) => error instanceof AgyInputValidationError && /不支持的图片格式/.test(error.message),
+      );
+      assert.equal(session.isAlive(), true, 'invalid image input must not break a healthy ACP session');
+      assert.equal(session.isRunning(), false);
+
       await session.sendMessage('describe images', {
         imagePaths: [pngPath, noExtPngPath],
       });
@@ -147,17 +162,12 @@ async function main(): Promise<void> {
         mimeType: 'image/png',
         data: TINY_PNG_BUFFER.toString('base64'),
       });
-
-      await assert.rejects(
-        session.sendMessage('bad image', { imagePaths: [badFilePath] }),
-        /不支持的图片格式/,
-      );
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   }
 
-  // 3. systemInstructionsProvider -> _meta.antigravity.systemPrompt.append & session/resume fallback
+  // 3. systemInstructionsProvider -> _meta.antigravity.systemPrompt.append & session/resume fallback + auth error propagation
   {
     const session = new AgyAcpSession({
       workingDirectory: '/tmp/repo',
@@ -191,21 +201,41 @@ async function main(): Promise<void> {
     assert.deepEqual(calls.map((c) => c.method), ['session/resume', 'session/new']);
     assert.deepEqual(calls[0].params._meta, meta);
     assert.deepEqual(calls[1].params._meta, meta);
+
+    const authFailRpc = {
+      request() {
+        return Promise.reject(new Error('session/resume: Authentication required (code=-32000)'));
+      },
+    };
+    await assert.rejects(
+      (session as any).openOrResumeSession(authFailRpc, meta),
+      (error: unknown) => error instanceof AgyAuthError,
+    );
   }
 
-  // 4. Runtime setModel() calls session/set_model and updates currentModelId
+  // 4. Runtime setModel() validates against availableModels and calls session/set_model
   {
     const session = new AgyAcpSession({ workingDirectory: '/tmp/repo' });
     const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
 
     (session as any).state = 'ready';
     (session as any).sessionId = 'sess-model';
+    (session as any).availableModels = [
+      { modelId: 'gemini-4-neon-high', name: 'Gemini 4 Neon (High)' },
+      { modelId: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5' },
+    ];
     (session as any).rpcClient = {
       request(method: string, params: Record<string, unknown>) {
         calls.push({ method, params });
         return Promise.resolve({});
       },
     };
+
+    await assert.rejects(
+      session.setModel('non-existent-model'),
+      (error: unknown) => error instanceof AgyInvalidModelError && error.modelId === 'non-existent-model',
+    );
+    assert.equal(calls.length, 0, 'unknown model should be rejected before sending RPC');
 
     await session.setModel('claude-sonnet-5-5');
     assert.equal(session.getCurrentModelId(), 'claude-sonnet-5-5');
@@ -259,7 +289,95 @@ async function main(): Promise<void> {
     assert.equal(session.isRunning(), false);
   }
 
-  // 6. Broken state check
+  // 6. listSessions follows nextCursor pagination and close() sends best-effort session/close
+  {
+    const session = new AgyAcpSession({ workingDirectory: '/tmp/repo' });
+    const rpcCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
+    let processStopped = false;
+
+    (session as any).state = 'ready';
+    (session as any).sessionId = 'sess-page';
+    (session as any).acpProcess = {
+      async stop() {
+        processStopped = true;
+        return { code: 0, signal: null };
+      },
+    };
+    (session as any).rpcClient = {
+      request(method: string, params: Record<string, unknown>) {
+        rpcCalls.push({ method, params });
+        if (method === 'session/list') {
+          if (!params.cursor) {
+            return Promise.resolve({
+              sessions: [
+                { sessionId: 's-1', cwd: '/tmp/repo', title: 'page 1', updatedAt: '2026-12-04T02:00:00Z' },
+              ],
+              nextCursor: 'cursor-2',
+            });
+          }
+          return Promise.resolve({
+            sessions: [
+              { sessionId: 's-1', cwd: '/tmp/repo', title: 'dup', updatedAt: '2026-12-04T02:00:00Z' },
+              { sessionId: 's-2', cwd: '/tmp/repo', title: 'page 2', updatedAt: '2026-12-04T01:00:00Z' },
+            ],
+          });
+        }
+        return Promise.resolve({});
+      },
+      closeAllPending() {},
+    };
+
+    const sessions = await session.listSessions('/tmp/repo');
+    assert.deepEqual(sessions.map((s) => s.sessionId), ['s-1', 's-2']);
+    assert.equal(rpcCalls.filter((c) => c.method === 'session/list').length, 2);
+
+    await session.close();
+    assert.equal(processStopped, true);
+    assert.ok(
+      rpcCalls.some((c) => c.method === 'session/close' && c.params.sessionId === 'sess-page'),
+      'close() should send best-effort session/close RPC',
+    );
+  }
+
+  // 7. Startup retry: retries once on transient failure, never retries on AgyAuthError or AgyInvalidModelError
+  {
+    let attempts = 0;
+    const retrySession = new AgyAcpSession({ workingDirectory: '/tmp/repo', startupRetries: 1 });
+    (retrySession as any).startProcessAndSession = async () => {
+      attempts += 1;
+      if (attempts === 1) {
+        throw new Error('transient spawn failure');
+      }
+      (retrySession as any).sessionId = 'sess-after-retry';
+      (retrySession as any).rpcClient = {};
+      (retrySession as any).state = 'ready';
+    };
+    await retrySession.ensureReady();
+    assert.equal(attempts, 2);
+    assert.equal(retrySession.getSessionId(), 'sess-after-retry');
+
+    let authAttempts = 0;
+    const authSession = new AgyAcpSession({ workingDirectory: '/tmp/repo', startupRetries: 1 });
+    (authSession as any).startProcessAndSession = async () => {
+      authAttempts += 1;
+      throw new AgyAuthError();
+    };
+    await assert.rejects(authSession.ensureReady(), (error: unknown) => error instanceof AgyAuthError);
+    assert.equal(authAttempts, 1, 'auth failure should not be retried');
+    assert.equal(authSession.isAlive(), false);
+
+    let modelAttempts = 0;
+    const badModelSession = new AgyAcpSession({ workingDirectory: '/tmp/repo', startupRetries: 1 });
+    (badModelSession as any).startProcessAndSession = async () => {
+      modelAttempts += 1;
+      throw new AgyInvalidModelError('bad-model');
+    };
+    await assert.rejects(badModelSession.ensureReady(), (error: unknown) => error instanceof AgyInvalidModelError);
+    assert.equal(modelAttempts, 1, 'invalid model failure should not be retried');
+    assert.equal(badModelSession.isAlive(), false);
+  }
+
+  // 8. Broken state check
   {
     const session = new AgyAcpSession({ workingDirectory: '/tmp/repo' });
     assert.equal(session.isAlive(), true);

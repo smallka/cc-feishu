@@ -181,6 +181,94 @@ async function main(): Promise<void> {
     await restartedManager.reset('oc_bound');
     assert.equal(new ChatBindingStore(bindingsFile).get('oc_bound')?.cwd, 'C:\\work\\repo-beta');
 
+    // Persisted chatStates: survives restart without marking unbound groups as bound
+    {
+      const stateStore = new ChatBindingStore(join(sandboxRoot, 'data', 'chat-states.json'));
+      stateStore.setChatState('oc_unbound_agy', {
+        provider: 'agy',
+        modelOverride: 'gemini-4-neon-high',
+        sessionId: 'agy-persisted-1',
+        lastActiveAt: new Date('2026-05-16T09:00:00+08:00').getTime(),
+      });
+      assert.equal(stateStore.get('oc_unbound_agy'), null, 'chatStates must not turn an unbound group into a bound cwd');
+
+      const reloadedStateStore = new ChatBindingStore(join(sandboxRoot, 'data', 'chat-states.json'));
+      const loaded = reloadedStateStore.getChatState('oc_unbound_agy');
+      assert.equal(loaded?.provider, 'agy');
+      assert.equal(loaded?.modelOverride, 'gemini-4-neon-high');
+      assert.equal(loaded?.sessionId, 'agy-persisted-1');
+
+      const capturedOptions: Array<{ provider?: string; cwd: string; resumeSessionId?: string; modelOverride?: string }> = [];
+      let currentNow = new Date('2026-05-16T10:00:00+08:00').getTime();
+      const hydratedManager = new ChatManager({
+        bindingStore: reloadedStateStore,
+        defaultCwd: 'C:\\work',
+        defaultProvider: 'codex',
+        now: () => currentNow,
+        sessionDecisionNotifier: async () => undefined,
+        agentFactory: (options) => {
+          capturedOptions.push(options);
+          return {
+            sendMessage: async () => undefined,
+            interrupt: () => false,
+            destroy: async () => undefined,
+            getAgentId: () => 'fake-hydrated',
+            getCwd: () => options.cwd,
+            getSessionId: () => options.resumeSessionId ?? 'agy-fresh-after-crossday',
+            isInitialized: () => true,
+            isAlive: () => true,
+            onResponse: () => undefined,
+            onError: () => undefined,
+            getStartTime: () => currentNow,
+          };
+        },
+      });
+
+      assert.equal(hydratedManager.getProvider('oc_unbound_agy'), 'agy');
+      assert.equal(hydratedManager.getCurrentModel('oc_unbound_agy'), 'gemini-4-neon-high');
+      assert.match(hydratedManager.getSessionInfo('oc_unbound_agy'), /Provider: agy/);
+      assert.match(hydratedManager.getSessionInfo('oc_unbound_agy'), /模型: gemini-4-neon-high/);
+
+      // Same workday resumes persisted sessionId with persisted modelOverride
+      await hydratedManager.sendMessage('oc_unbound_agy', '继续刚才的内容');
+      assert.equal(capturedOptions.length, 1);
+      assert.equal(capturedOptions[0].provider, 'agy');
+      assert.equal(capturedOptions[0].resumeSessionId, 'agy-persisted-1');
+      assert.equal(capturedOptions[0].modelOverride, 'gemini-4-neon-high');
+
+      // Cross workday after another restart starts a fresh session while preserving provider & modelOverride
+      currentNow = new Date('2026-05-17T08:00:00+08:00').getTime();
+      const nextDayManager = new ChatManager({
+        bindingStore: new ChatBindingStore(join(sandboxRoot, 'data', 'chat-states.json')),
+        defaultCwd: 'C:\\work',
+        defaultProvider: 'codex',
+        now: () => currentNow,
+        sessionDecisionNotifier: async () => undefined,
+        agentFactory: (options) => {
+          capturedOptions.push(options);
+          return {
+            sendMessage: async () => undefined,
+            interrupt: () => false,
+            destroy: async () => undefined,
+            getAgentId: () => 'fake-nextday',
+            getCwd: () => options.cwd,
+            getSessionId: () => options.resumeSessionId ?? 'agy-nextday-new',
+            isInitialized: () => true,
+            isAlive: () => true,
+            onResponse: () => undefined,
+            onError: () => undefined,
+            getStartTime: () => currentNow,
+          };
+        },
+      });
+
+      await nextDayManager.sendMessage('oc_unbound_agy', '早上好，处理一个新问题');
+      assert.equal(capturedOptions.length, 2);
+      assert.equal(capturedOptions[1].provider, 'agy');
+      assert.equal(capturedOptions[1].resumeSessionId, undefined);
+      assert.equal(capturedOptions[1].modelOverride, 'gemini-4-neon-high');
+    }
+
     console.log('chat-binding.test.ts passed');
   } finally {
     rmSync(sandboxRoot, { recursive: true, force: true });

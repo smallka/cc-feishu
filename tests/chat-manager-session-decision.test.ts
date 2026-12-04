@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 process.env.FEISHU_APP_ID = process.env.FEISHU_APP_ID || 'test-app-id';
 process.env.FEISHU_APP_SECRET = process.env.FEISHU_APP_SECRET || 'test-app-secret';
@@ -7,8 +10,13 @@ import type { ChatAgent, OnErrorCallback, OnResponseCallback, SendMessageOptions
 import type { CreateAgentOptions } from '../src/agent/factory';
 
 const {
+  ChatBindingStore,
+} = require('../src/bot/chat-binding-store') as typeof import('../src/bot/chat-binding-store');
+const {
   ChatManager,
 } = require('../src/bot/chat-manager') as typeof import('../src/bot/chat-manager');
+
+const tempDirs: string[] = [];
 
 class FakeAgent implements ChatAgent {
   responseCallback: OnResponseCallback | null = null;
@@ -79,8 +87,11 @@ function createHarness(initialNow: number) {
   const notices: string[] = [];
   const capturedOptions: CreateAgentOptions[] = [];
   const createdAgents: FakeAgent[] = [];
+  const tempDir = mkdtempSync(join(tmpdir(), 'cc-feishu-session-decision-'));
+  tempDirs.push(tempDir);
 
   const manager = new ChatManager({
+    bindingStore: new ChatBindingStore(join(tempDir, 'chat-bindings.json')),
     defaultCwd: 'C:\\work\\repo-alpha',
     defaultProvider: 'codex',
     agentIdleTtlMs: 60_000,
@@ -203,7 +214,13 @@ async function main(): Promise<void> {
   console.log('chat-manager-session-decision.test.ts passed');
 }
 
-void main().catch((error) => {
-  console.error(error);
-  process.exitCode = 1;
-});
+void main()
+  .finally(() => {
+    for (const dir of tempDirs) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  })
+  .catch((error) => {
+    console.error(error);
+    process.exitCode = 1;
+  });
