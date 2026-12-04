@@ -36,15 +36,41 @@ export function resolveAgyLaunchConfig(
 
   const platform = options.platform ?? process.platform;
   const checkExists = options.existsSyncFn ?? existsSync;
+  const homeDir = options.homeDir ?? os.homedir();
 
-  if (platform !== 'win32') {
-    if (!isExecutableOnPath('agy', env.PATH, checkExists)) {
-      const localBinCandidate = path.posix.join(options.homeDir ?? os.homedir(), '.local', 'bin', 'agy');
-      if (checkExists(localBinCandidate)) {
-        return {
-          executablePath: localBinCandidate,
-        };
+  if (platform === 'win32') {
+    const rawPath = env.PATH ?? env.Path;
+    if (!isWindowsExecutableOnPath('agy', rawPath, checkExists)) {
+      const candidates: string[] = [];
+      const localAppData = env.LOCALAPPDATA?.trim();
+      if (localAppData) {
+        candidates.push(path.win32.join(localAppData, 'agy', 'bin', 'agy.exe'));
       }
+      candidates.push(
+        path.win32.join(homeDir, 'AppData', 'Local', 'agy', 'bin', 'agy.exe'),
+        path.win32.join(homeDir, '.local', 'bin', 'agy.exe'),
+      );
+
+      for (const candidate of candidates) {
+        if (checkExists(candidate)) {
+          return {
+            executablePath: candidate,
+          };
+        }
+      }
+    }
+
+    return {
+      executablePath: 'agy',
+    };
+  }
+
+  if (!isPosixExecutableOnPath('agy', env.PATH, checkExists)) {
+    const localBinCandidate = path.posix.join(homeDir, '.local', 'bin', 'agy');
+    if (checkExists(localBinCandidate)) {
+      return {
+        executablePath: localBinCandidate,
+      };
     }
   }
 
@@ -67,6 +93,14 @@ export function resolveAgyAcpSpawnTarget(
   const argsDisplay = acpArgs.join(' ');
 
   if (platform === 'win32') {
+    if (executablePath.toLowerCase().endsWith('.exe')) {
+      return {
+        command: executablePath,
+        args: acpArgs,
+        launchDescription: `direct spawn (${executablePath} ${argsDisplay})`,
+      };
+    }
+
     return {
       command: 'cmd.exe',
       args: ['/d', '/s', '/c', executablePath, ...acpArgs],
@@ -91,7 +125,7 @@ function readAgyCommandOverride(env: NodeJS.ProcessEnv): string | null {
   return trimmedCommand ? trimmedCommand : null;
 }
 
-function isExecutableOnPath(
+function isPosixExecutableOnPath(
   executableName: string,
   rawPath: string | undefined,
   checkExists: (filePath: string) => boolean,
@@ -108,6 +142,32 @@ function isExecutableOnPath(
 
     if (checkExists(path.posix.join(normalizedDir, executableName))) {
       return true;
+    }
+  }
+
+  return false;
+}
+
+function isWindowsExecutableOnPath(
+  executableName: string,
+  rawPath: string | undefined,
+  checkExists: (filePath: string) => boolean,
+): boolean {
+  if (!rawPath) {
+    return false;
+  }
+
+  const extensions = ['.exe', '.cmd', '.bat'];
+  for (const dir of rawPath.split(';')) {
+    const normalizedDir = dir.trim().replace(/^"+|"+$/g, '');
+    if (!normalizedDir) {
+      continue;
+    }
+
+    for (const ext of extensions) {
+      if (checkExists(path.win32.join(normalizedDir, `${executableName}${ext}`))) {
+        return true;
+      }
     }
   }
 

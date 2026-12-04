@@ -53,6 +53,7 @@ async function main(): Promise<void> {
   const originalSendMessage = chatManager.sendMessage.bind(chatManager);
   const originalSwitchCwd = chatManager.switchCwd.bind(chatManager);
   const originalSwitchProvider = chatManager.switchProvider.bind(chatManager);
+  const originalGetProvider = chatManager.getProvider.bind(chatManager);
   const originalGetSessionInfo = chatManager.getSessionInfo.bind(chatManager);
   const originalBindingGet = chatBindingStore.get.bind(chatBindingStore);
 
@@ -63,9 +64,11 @@ async function main(): Promise<void> {
     const switchedCwds: string[] = [];
     const switchedProviders: string[] = [];
     let resolveQueuedPrompt: (() => void) | null = null;
-    const queuedPromptObserved = new Promise<void>((resolve) => {
+    let queuedPromptObserved = new Promise<void>((resolve) => {
       resolveQueuedPrompt = resolve;
     });
+    let activeProvider: 'claude' | 'codex' | 'agy' = 'codex';
+    chatManager.getProvider = (() => activeProvider) as typeof chatManager.getProvider;
 
     chatBindingStore.get = ((bindingChatId: string) => {
       if (bindingChatId === chatId) {
@@ -115,8 +118,18 @@ async function main(): Promise<void> {
     await queuedPromptObserved;
     assert.deepEqual(sentPrompts, ['继续实现']);
 
+    // AGY native slash command (e.g. /compact) must go through the workload queue rather than being intercepted
+    activeProvider = 'agy';
+    queuedPromptObserved = new Promise<void>((resolve) => {
+      resolveQueuedPrompt = resolve;
+    });
+    await handleMessage(createTextEvent('om_control_agy_compact', chatId, '/compact') as never);
+    await queuedPromptObserved;
+    assert.deepEqual(sentPrompts, ['继续实现', '/compact']);
+
     console.log('control-routing-immediate.test.ts passed');
   } finally {
+    chatManager.getProvider = originalGetProvider as typeof chatManager.getProvider;
     messageService.sendTextMessage = originalSendTextMessage as typeof messageService.sendTextMessage;
     messageService.sendCardMessage = originalSendCardMessage as typeof messageService.sendCardMessage;
     messageService.addReaction = originalAddReaction as typeof messageService.addReaction;
