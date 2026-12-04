@@ -71,10 +71,6 @@ export interface AcpResumeSessionParams {
   _meta?: AcpSessionMeta;
 }
 
-export interface AcpAuthenticateParams {
-  methodId: string;
-}
-
 export interface AcpSetModelParams {
   sessionId: string;
   modelId: string;

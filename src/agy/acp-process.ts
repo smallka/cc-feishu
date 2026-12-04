@@ -244,8 +244,7 @@ export class AgyAcpProcess {
   }
 
   getStderrTail(): string {
-    const raw = Buffer.concat(this.stderrChunks).toString('utf8').trim();
-    return sanitizeSecrets(raw, this.env ?? process.env);
+    return Buffer.concat(this.stderrChunks).toString('utf8').trim();
   }
 
   private cleanupProcessHandles(): void {
@@ -272,23 +271,6 @@ export class AgyAcpProcess {
       return;
     }
   }
-}
-
-function sanitizeSecrets(text: string, env: NodeJS.ProcessEnv): string {
-  if (!text) {
-    return text;
-  }
-
-  let sanitized = text;
-  const secretValues = [env.GEMINI_API_KEY, env.GOOGLE_API_KEY]
-    .map(value => value?.trim())
-    .filter((value): value is string => Boolean(value && value.length >= 6));
-
-  for (const secret of secretValues) {
-    sanitized = sanitized.split(secret).join('[REDACTED]');
-  }
-
-  return sanitized;
 }
 
 function defaultSpawnFactory(

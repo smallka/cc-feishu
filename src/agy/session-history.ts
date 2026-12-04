@@ -12,7 +12,6 @@ const ACP_PROTOCOL_VERSION = 1;
 export interface EphemeralAgySessionQueryOptions {
   cwd?: string;
   commandOverride?: string;
-  authMethodId?: string;
   env?: NodeJS.ProcessEnv;
   timeoutMs?: number;
 }
@@ -113,10 +112,6 @@ export async function queryAgySessionsViaEphemeralProcess(
       },
       timeoutMs,
     );
-
-    if (options.authMethodId) {
-      await rpcClient.request('authenticate', { methodId: options.authMethodId }, timeoutMs);
-    }
 
     const result = await rpcClient.request<AcpSessionListResult>(
       'session/list',
