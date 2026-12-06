@@ -166,7 +166,6 @@ export class ChatManager {
   private readonly agyModelListProvider?: AgyModelListProvider;
   private readonly agyCatalogProvider: AgyCatalogProvider;
   private readonly idleTimers = new Map<string, TimeoutHandle>();
-  private readonly activeActivities = new Map<string, { agent: ChatAgent; onActivity: SendMessageOptions['onActivity'] }>();
 
   constructor(options: ChatManagerOptions = {}) {
     this.bindingStore = options.bindingStore ?? chatBindingStore;
@@ -645,7 +644,7 @@ export class ChatManager {
   }
 
   async sendMessage(chatId: string, text: string, options?: SendMessageOptions): Promise<void> {
-    const sessionDecision = await this.applySessionDecision(chatId, text, options?.evaluateSessionIntent);
+    const sessionDecision = await this.applySessionDecision(chatId, text);
     const provider = this.getChatProvider(chatId);
     const agent = this.getOrCreateAgent(chatId);
     this.cancelIdleTimer(chatId);
@@ -659,23 +658,16 @@ export class ChatManager {
       messageLength: text.length,
       messageText: text,
     });
-    const activity = { agent, onActivity: options?.onActivity };
-    this.activeActivities.set(chatId, activity);
     try {
       await agent.sendMessage(text, options);
     } catch (error) {
-      if (this.agents.get(chatId) === agent && error instanceof AgyInvalidModelError) {
+      if (error instanceof AgyInvalidModelError) {
         this.clearModelOverride(chatId, error.modelId);
       }
       throw error;
     } finally {
-      if (this.activeActivities.get(chatId) === activity) {
-        this.activeActivities.delete(chatId);
-      }
-      if (this.agents.get(chatId) === agent) {
-        this.touchChat(chatId, agent);
-        this.scheduleIdleReclaim(chatId, agent);
-      }
+      this.touchChat(chatId, agent);
+      this.scheduleIdleReclaim(chatId, agent);
     }
   }
 
@@ -1082,8 +1074,8 @@ export class ChatManager {
         agentId: agent.getAgentId(),
         sessionId: agent.getSessionId(),
       });
-      this.agents.delete(chatId);
       agent.destroy().catch(() => {});
+      this.agents.delete(chatId);
     }
 
     const data = this.getHydratedChatData(chatId);
@@ -1114,32 +1106,12 @@ export class ChatManager {
 
     const expectedSessionId = resumeSessionId ?? agent.getSessionId();
 
-    agent.onResponse(async (text) => {
-      if (this.agents.get(chatId) !== agent) {
-        logger.debug('[ChatManager] Ignoring stale agent response', { chatId, agentId: agent.getAgentId() });
-        return;
-      }
-      const activity = this.activeActivities.get(chatId);
-      if (activity?.agent === agent) {
-        activity.onActivity?.({
-          phase: 'sending_response',
-          reason: 'sending response to feishu',
-          threadId: agent.getSessionId() ?? null,
-        });
-      }
+    agent.onResponse((text) => {
       const currentData = this.chats.get(chatId);
 
       if (currentData && !currentData.sessionNotified) {
         const actualSessionId = agent.getSessionId();
         const sessionChanged = actualSessionId !== expectedSessionId;
-
-        this.saveChatData(chatId, {
-          ...currentData,
-          sessionNotified: true,
-          sessionId: actualSessionId,
-          implicitResumeAllowed: true,
-          lastActiveAt: this.now(),
-        });
 
         if (sessionChanged || !resumeSessionId) {
           let message = '';
@@ -1150,18 +1122,19 @@ export class ChatManager {
           }
 
           if (message) {
-            try {
-              await messageService.sendTextMessage(chatId, message);
-            } catch (error) {
-              logger.warn('[ChatManager] Failed to send session notice', { chatId, error });
-            }
+            messageService.sendTextMessage(chatId, message).catch(() => {});
           }
         }
+
+        this.saveChatData(chatId, {
+          ...currentData,
+          sessionNotified: true,
+          sessionId: actualSessionId,
+          implicitResumeAllowed: true,
+          lastActiveAt: this.now(),
+        });
       }
 
-      if (this.agents.get(chatId) !== agent) {
-        return;
-      }
       logger.info('[ChatManager] Agent response received', {
         chatId,
         provider,
@@ -1169,14 +1142,10 @@ export class ChatManager {
         textLength: text.length,
         responseText: text,
       });
-      await this.sendResponse(chatId, text);
+      this.sendResponse(chatId, text);
     });
 
     agent.onError((error) => {
-      if (this.agents.get(chatId) !== agent) {
-        logger.debug('[ChatManager] Ignoring stale agent error', { chatId, agentId: agent.getAgentId() });
-        return;
-      }
       logger.error('[ChatManager] Agent error', { chatId, provider, error: error.message });
       if (error instanceof AgyInvalidModelError) {
         this.clearModelOverride(chatId, error.modelId);
@@ -1363,50 +1332,29 @@ export class ChatManager {
     return `**${index}.** \`${session.sessionId.slice(0, 8)}...\`${marker}  ${age}前`;
   }
 
-  private async sendResponse(chatId: string, text: string): Promise<void> {
-    if (!text.trim()) {
-      text = '已完成处理，但模型未返回文本内容。';
-    }
+  private sendResponse(chatId: string, text: string): void {
     const maxLen = 4000;
     if (text.length <= maxLen) {
-      try {
-        await messageService.sendCardMessage(chatId, text);
+      messageService.sendCardMessage(chatId, text).then(() => {
         logger.debug('[ChatManager] Response sent', { chatId, textLength: text.length });
-        return;
-      } catch (error) {
-        logger.error('[ChatManager] Failed to send response card, falling back to text', { chatId, error });
-      }
+      }).catch(err => {
+        logger.error('[ChatManager] Failed to send response', { chatId, error: err.message });
+      });
+      return;
     }
 
-    await this.sendLongMessage(chatId, text, maxLen);
+    this.sendLongMessage(chatId, text, maxLen).catch(err => {
+      logger.error('[ChatManager] Failed to send long response', { chatId, error: err.message });
+    });
   }
 
   private async sendLongMessage(chatId: string, text: string, maxLen: number): Promise<void> {
-    let failed = false;
-    for (let i = 0; i < text.length;) {
-      let end = Math.min(i + maxLen, text.length);
-      // Keep UTF-16 surrogate pairs together at chunk boundaries.
-      if (
-        end < text.length
-        && text.charCodeAt(end - 1) >= 0xD800 && text.charCodeAt(end - 1) <= 0xDBFF
-        && text.charCodeAt(end) >= 0xDC00 && text.charCodeAt(end) <= 0xDFFF
-      ) {
-        end -= 1;
-      }
-      const chunk = text.slice(i, end);
-      i = end;
+    for (let i = 0; i < text.length; i += maxLen) {
+      const chunk = text.slice(i, i + maxLen);
       try {
         await messageService.sendTextMessage(chatId, chunk);
       } catch (err: any) {
-        failed = true;
         logger.error('[ChatManager] Failed to send chunk', { chatId, error: err.message });
-      }
-    }
-    if (failed) {
-      try {
-        await messageService.sendTextMessage(chatId, '回复发送失败，请稍后重试。');
-      } catch (error) {
-        logger.warn('[ChatManager] Failed to send delivery failure notice', { chatId, error });
       }
     }
   }
@@ -1418,9 +1366,6 @@ export class ChatManager {
       return;
     }
 
-    if (this.agents.get(chatId) === agent) {
-      this.agents.delete(chatId);
-    }
     try {
       await agent.destroy();
     } catch (error: any) {
@@ -1430,9 +1375,10 @@ export class ChatManager {
         error: error.message,
       });
     }
+    this.agents.delete(chatId);
   }
 
-  private async applySessionDecision(chatId: string, text: string, evaluateSessionIntent = true): Promise<SessionDecision> {
+  private async applySessionDecision(chatId: string, text: string): Promise<SessionDecision> {
     const currentData = this.getHydratedChatData(chatId);
     const currentAgent = this.agents.get(chatId);
     const hasKnownSession = !!currentAgent?.isAlive()
@@ -1444,7 +1390,6 @@ export class ChatManager {
       previousAtMs,
       currentAtMs: this.now(),
       text,
-      evaluateSessionIntent,
       workdayCutoffHour: this.sessionDayCutoffHour,
       allowImplicitContinue: currentData?.implicitResumeAllowed !== false,
     });
@@ -1515,9 +1460,6 @@ export class ChatManager {
   }
 
   private scheduleIdleReclaim(chatId: string, agent: ChatAgent): void {
-    if (this.agents.get(chatId) !== agent) {
-      return;
-    }
     this.cancelIdleTimer(chatId);
 
     if (
@@ -1548,11 +1490,12 @@ export class ChatManager {
   }
 
   private async reclaimIdleAgent(chatId: string, expectedAgent: ChatAgent): Promise<void> {
+    this.idleTimers.delete(chatId);
+
     const agent = this.agents.get(chatId);
     if (!agent || agent !== expectedAgent) {
       return;
     }
-    this.idleTimers.delete(chatId);
 
     if (!agent.isAlive() || agent.isRunning?.()) {
       this.scheduleIdleReclaim(chatId, agent);
@@ -1570,18 +1513,6 @@ export class ChatManager {
       idleTtlMs: this.agentIdleTtlMs,
     });
 
-    // Detach and persist before destroy can yield to a new message or control command.
-    this.agents.delete(chatId);
-    if (currentData) {
-      this.saveChatData(chatId, {
-        ...currentData,
-        sessionId,
-        implicitResumeAllowed: false,
-        lastActiveAt: this.now(),
-        idleReclaimedAt: this.now(),
-      });
-    }
-
     try {
       await agent.destroy();
     } catch (error: any) {
@@ -1590,6 +1521,23 @@ export class ChatManager {
         provider: currentData?.provider ?? this.getChatProvider(chatId),
         agentId: agent.getAgentId(),
         error: error.message,
+      });
+      this.scheduleIdleReclaim(chatId, agent);
+      return;
+    }
+
+    if (this.agents.get(chatId) !== agent) {
+      return;
+    }
+
+    this.agents.delete(chatId);
+    if (currentData) {
+      this.saveChatData(chatId, {
+        ...currentData,
+        sessionId,
+        implicitResumeAllowed: false,
+        lastActiveAt: this.now(),
+        idleReclaimedAt: this.now(),
       });
     }
   }

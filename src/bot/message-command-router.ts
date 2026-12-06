@@ -20,7 +20,6 @@ import {
 } from './work-directory';
 
 export interface CommandRouteTask {
-  evaluateSessionIntent?: boolean;
   text: string;
   messageType: string;
   imagePaths?: string[];
@@ -31,7 +30,6 @@ export interface CommandRouteTask {
 }
 
 export interface CommandRouteOptions {
-  prepareSessionSwitch?: (chatId: string) => Promise<number>;
   getActiveTaskStatus: (chatId: string) => string | null;
   onActivity?: (event?: ActivityEvent) => void;
 }
@@ -486,12 +484,12 @@ async function applyThoughtLevelSwitch(chatId: string, level: string): Promise<v
   }
 }
 
-async function executeMenuAction(chatId: string, action: MenuAction, options: CommandRouteOptions): Promise<void> {
+async function executeMenuAction(chatId: string, action: MenuAction): Promise<void> {
   if (action.type === 'resume_session') {
     const result = await resumeSessionTarget(chatId, {
       sessionId: action.sessionId,
       cwd: action.cwd,
-    }, options);
+    });
     await messageService.sendTextMessage(chatId, result);
     return;
   }
@@ -509,7 +507,7 @@ async function executeMenuAction(chatId: string, action: MenuAction, options: Co
       return;
     }
 
-    await switchCwd(chatId, action.cwd, options);
+    await switchCwd(chatId, action.cwd);
     return;
   }
 
@@ -519,7 +517,7 @@ async function executeMenuAction(chatId: string, action: MenuAction, options: Co
       return;
     }
 
-    await switchCwd(chatId, action.cwd, options);
+    await switchCwd(chatId, action.cwd);
     return;
   }
 
@@ -538,9 +536,6 @@ async function executeMenuAction(chatId: string, action: MenuAction, options: Co
     return;
   }
 
-  if (chatManager.getProvider(chatId) !== action.provider) {
-    await options.prepareSessionSwitch?.(chatId);
-  }
   const result = await chatManager.switchProvider(chatId, action.provider);
   await messageService.sendTextMessage(
     chatId,
@@ -548,10 +543,7 @@ async function executeMenuAction(chatId: string, action: MenuAction, options: Co
   );
 }
 
-async function switchCwd(chatId: string, cwd: string, options: CommandRouteOptions): Promise<void> {
-  if (chatManager.getCurrentCwd(chatId) !== cwd) {
-    await options.prepareSessionSwitch?.(chatId);
-  }
+async function switchCwd(chatId: string, cwd: string): Promise<void> {
   await chatManager.switchCwd(chatId, cwd);
   if (chatManager.supportsSessionResume(chatId)) {
     try {
@@ -574,7 +566,7 @@ function formatValidChoices(validChoices: number[]): string {
   return validChoices.join('、');
 }
 
-async function handleMenuSelection(chatId: string, text: string, options: CommandRouteOptions): Promise<boolean> {
+async function handleMenuSelection(chatId: string, text: string): Promise<boolean> {
   const resolved = menuContext.resolve(chatId, text);
   if (!resolved) {
     return false;
@@ -582,7 +574,7 @@ async function handleMenuSelection(chatId: string, text: string, options: Comman
 
   switch (resolved.kind) {
     case 'selected':
-      await executeMenuAction(chatId, resolved.action, options);
+      await executeMenuAction(chatId, resolved.action);
       return true;
     case 'cancelled':
       await messageService.sendTextMessage(chatId, '已取消当前选择。');
@@ -605,12 +597,11 @@ async function sendMenu(chatId: string, context: Omit<MenuContext, 'expiresAt'>)
   await messageService.sendCardMessage(chatId, renderMenu(activeMenu));
 }
 
-async function resumeSessionTarget(chatId: string, target: SessionTarget, options: CommandRouteOptions): Promise<string> {
+async function resumeSessionTarget(chatId: string, target: SessionTarget): Promise<string> {
   if (!isDirectoryAvailable(target.cwd)) {
     return getInvalidBindingText(target.cwd);
   }
 
-  await options.prepareSessionSwitch?.(chatId);
   await chatManager.switchCwd(chatId, target.cwd);
   return chatManager.resumeSession(chatId, target.sessionId);
 }
@@ -852,7 +843,7 @@ export async function handleMessageCommand(
       return { kind: 'command' };
     }
 
-    await switchCwd(chatId, target, options);
+    await switchCwd(chatId, target);
     return { kind: 'command' };
   }
 
@@ -923,7 +914,7 @@ export async function handleMessageCommand(
         const result = await resumeSessionTarget(chatId, {
           sessionId: target.sessionId,
           cwd: target.cwd,
-        }, options);
+        });
         await messageService.sendTextMessage(chatId, result);
         return { kind: 'command' };
       }
@@ -934,7 +925,7 @@ export async function handleMessageCommand(
         return { kind: 'command' };
       }
 
-      const result = await resumeSessionTarget(chatId, target, options);
+      const result = await resumeSessionTarget(chatId, target);
       await messageService.sendTextMessage(chatId, result);
     } catch (error: any) {
       await messageService.sendTextMessage(chatId, `恢复会话失败: ${error?.message ?? String(error)}`);
@@ -942,7 +933,7 @@ export async function handleMessageCommand(
     return { kind: 'command' };
   }
 
-  if (await handleMenuSelection(chatId, text, options)) {
+  if (await handleMenuSelection(chatId, text)) {
     return { kind: 'command' };
   }
 
@@ -958,7 +949,6 @@ export async function handleMessageCommand(
     await chatManager.sendMessage(chatId, text, {
       onActivity: options.onActivity,
       imagePaths: task.imagePaths,
-      evaluateSessionIntent: task.evaluateSessionIntent,
     });
   } finally {
     options.onActivity?.({

@@ -141,7 +141,7 @@ export class AgyAgent implements ChatAgent {
         textLength: responseText.length,
         responseText,
       });
-      await this.onResponseCallback?.(responseText);
+      this.onResponseCallback?.(responseText);
       if (options?.onComplete) {
         await options.onComplete();
       }

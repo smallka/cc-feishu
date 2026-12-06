@@ -1,6 +1,3 @@
-import type { ChatAgent } from '../src/agent/types';
-import type { ChatBindingStore } from '../src/bot/chat-binding-store';
-import type { CreateAgentOptions } from '../src/agent/factory';
 import assert from 'assert/strict';
 
 process.env.FEISHU_APP_ID = process.env.FEISHU_APP_ID || 'test-app-id';
@@ -239,95 +236,7 @@ async function main(): Promise<void> {
   }
 }
 
-main().then(runMediaSessionIntentRegression).catch((error) => {
+main().catch((error) => {
   console.error(error);
   process.exitCode = 1;
 });
-
-async function runMediaSessionIntentRegression(): Promise<void> {
-  process.env.FEISHU_APP_ID = 'test-app-id';
-  process.env.FEISHU_APP_SECRET = 'test-app-secret';
-  process.env.FEISHU_ALLOWED_OPEN_IDS = 'ou_admin';
-
-  const { ChatManager, chatManager } = require('../src/bot/chat-manager') as typeof import('../src/bot/chat-manager');
-  const { handleMessage, stopMessageHandling } = require('../src/handlers/message.handler') as typeof import('../src/handlers/message.handler');
-  const { parseMessageTask } = require('../src/handlers/message-intake') as typeof import('../src/handlers/message-intake');
-  const messageService = (require('../src/services/message.service') as typeof import('../src/services/message.service')).default;
-
-  async function main(): Promise<void> {
-    const managerOriginals = { sendMessage: chatManager.sendMessage, getProvider: chatManager.getProvider };
-    const serviceOriginals = { sendTextMessage: messageService.sendTextMessage, addReaction: messageService.addReaction,
-      removeReaction: messageService.removeReaction, downloadMessageImage: messageService.downloadMessageImage,
-      downloadMessageFile: messageService.downloadMessageFile };
-    const prompts: string[] = [];
-    try {
-      chatManager.getProvider = () => 'codex';
-      messageService.sendTextMessage = async () => { assert.fail('unexpected media/error reply'); };
-      messageService.addReaction = async () => null;
-      messageService.removeReaction = async () => {};
-      messageService.downloadMessageImage = async () => 'image.png';
-      messageService.downloadMessageFile = async () => 'reset session.txt';
-
-      const media: Array<[string, unknown]> = [
-        ['image', { image_key: 'image' }],
-        ['file', { file_key: 'file', file_name: 'reset session.txt' }],
-        ['post', { content: [[{ tag: 'img', image_key: 'image' }]] }],
-        ['post', { content: [[{ tag: 'img', image_key: 'a' }, { tag: 'img', image_key: 'b' }]] }],
-      ];
-      const genuine: Array<[string, unknown]> = [
-        ['text', { text: '继续昨天那个任务' }],
-        ['post', { content: [[{ tag: 'text', text: '继续昨天那个任务' }, { tag: 'img', image_key: 'image' }]] }],
-        ['post', { title: '继续昨天那个任务', content: [[{ tag: 'img', image_key: 'image' }]] }],
-      ];
-      let index = 0;
-      for (const sameDay of [false, true]) {
-        for (const [kind, content] of [...media, ...genuine]) {
-          const synthetic = index % (media.length + genuine.length) < media.length;
-          const id = `intent-${index++}`;
-          const options: CreateAgentOptions[] = [];
-          const notices: string[] = [];
-          const current = new Date(2026, 4, 17, 10).getTime();
-          const previous = new Date(2026, 4, sameDay ? 17 : 16, 9).getTime();
-          const manager = new ChatManager({
-            defaultCwd: process.cwd(), defaultProvider: 'codex', agentIdleTtlMs: 0, now: () => current,
-            sessionDecisionNotifier: async (_chatId, text) => { notices.push(text); },
-            bindingStore: { get: () => null, setChatState: () => {} } as unknown as ChatBindingStore,
-            agentFactory: input => {
-              options.push(input);
-              return { sendMessage: async (text: string) => { prompts.push(text); }, interrupt: () => true,
-                destroy: async () => {}, getAgentId: () => 'fake', getCwd: () => input.cwd,
-                getSessionId: () => input.resumeSessionId ?? 'new', isInitialized: () => true, isAlive: () => true,
-                onResponse: () => {}, onError: () => {}, getStartTime: () => current } satisfies ChatAgent;
-            },
-          });
-          (manager as any).chats.set(id, { cwd: process.cwd(), provider: 'codex', sessionId: 'previous', lastActiveAt: previous });
-          let finished!: () => void;
-          let failed!: (error: unknown) => void;
-          const done = new Promise<void>((resolve, reject) => { finished = resolve; failed = reject; });
-          chatManager.sendMessage = async (...args) => {
-            try { await manager.sendMessage(...args); finished(); } catch (error) { failed(error); throw error; }
-          };
-          const event: MessageEvent = { sender: { sender_type: 'user', sender_id: { open_id: 'ou_admin' } }, message: {
-            message_id: id, chat_id: id, chat_type: 'p2p', message_type: kind, content: JSON.stringify(content),
-          } };
-          assert.equal(parseMessageTask(event)?.evaluateSessionIntent !== false, !synthetic);
-          await handleMessage(event); await done;
-          assert.equal(options[0].resumeSessionId, sameDay || !synthetic ? 'previous' : undefined, `${kind}: resume decision`);
-          assert.deepEqual(notices, sameDay ? [] : synthetic
-            ? ['已跨作息日，未检测到继续意图，已新开会话。']
-            : ['检测到继续意图，沿用上一个会话。']);
-        }
-      }
-      assert.ok(prompts.some(text => text.includes('请先读取该文件，再继续处理当前请求。')), 'file prompt remains intact');
-      assert.ok(prompts.some(text => text === '用户发送了一张图片，请结合图片内容继续处理当前请求。'));
-      await stopMessageHandling();
-      console.log('message-media-materialization.test.ts: session intent regressions passed');
-    } finally {
-      Object.assign(chatManager, managerOriginals);
-      Object.assign(messageService, serviceOriginals);
-    }
-  }
-
-  const watchdog = setTimeout(() => { console.error('Media session intent regressions timed out'); process.exit(1); }, 15_000);
-  try { await main(); } finally { clearTimeout(watchdog); }
-}

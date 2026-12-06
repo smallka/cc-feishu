@@ -47,7 +47,6 @@ function main(): void {
       data: imageEvent,
       text: '用户发送了一张图片，请结合图片内容继续处理当前请求。',
       messageType: 'image',
-      evaluateSessionIntent: false,
       imageKey: 'img_key',
     },
   );
@@ -61,7 +60,6 @@ function main(): void {
       data: fileEvent,
       text: '用户发送了一个文件。',
       messageType: 'file',
-      evaluateSessionIntent: false,
       fileKey: 'file_key',
       fileName: 'report.txt',
     },
@@ -110,7 +108,6 @@ function main(): void {
   const parsedLocalePost = parseMessageTask(localePostEvent);
   assert.ok(parsedLocalePost);
   assert.equal(parsedLocalePost.messageType, 'post');
-  assert.equal(parsedLocalePost.evaluateSessionIntent, false);
   assert.deepEqual(parsedLocalePost.imageKeys, ['img_a', 'img_b']);
   assert.equal(parsedLocalePost.text, '用户发送了多张图片，请结合图片内容继续处理当前请求。');
 

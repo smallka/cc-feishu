@@ -76,8 +76,7 @@ export class CodexAgent implements ChatAgent {
         textLength: result.text.length,
         responseText: result.text,
       });
-      const responseText = result.text.trim() ? result.text : '已完成处理，但模型未返回文本内容。';
-      await this.onResponseCallback?.(responseText);
+      this.onResponseCallback?.(result.text);
     } catch (error) {
       if (error instanceof TurnAbortedError) {
         logger.info('[CodexAgent] Turn aborted', {

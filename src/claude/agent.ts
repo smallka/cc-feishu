@@ -1,4 +1,4 @@
-import logger from '../utils/logger';
+﻿import logger from '../utils/logger';
 import type { ChatAgent, OnErrorCallback, OnResponseCallback, SendMessageOptions } from '../agent/types';
 import { CLILauncher } from './launcher';
 import { CLIBridge } from './bridge';
@@ -40,7 +40,9 @@ export class Agent implements ChatAgent {
         textLength: text.length,
         responseText: text,
       });
-      return this.onResponseCallback?.(text);
+      if (this.onResponseCallback) {
+        this.onResponseCallback(text);
+      }
     });
 
     this.launcher.onExit((code) => {

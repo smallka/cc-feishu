@@ -44,7 +44,6 @@ interface PostBody {
 }
 
 export interface ParsedMessageTask {
-  evaluateSessionIntent?: boolean;
   data: MessageEvent;
   text: string;
   messageType: string;
@@ -141,7 +140,6 @@ function parseImageTask(data: MessageEvent): ParsedMessageTask | null {
     data,
     text: '用户发送了一张图片，请结合图片内容继续处理当前请求。',
     messageType: 'image',
-    evaluateSessionIntent: false,
     imageKey,
   };
 }
@@ -175,7 +173,6 @@ function parseFileTask(data: MessageEvent): ParsedMessageTask | null {
     data,
     text: '用户发送了一个文件。',
     messageType: 'file',
-    evaluateSessionIntent: false,
     fileKey,
     fileName: content.file_name,
   };
@@ -289,7 +286,6 @@ function parsePostTask(data: MessageEvent): ParsedMessageTask | null {
     data,
     text: extractedText || defaultImagePrompt,
     messageType: 'post',
-    ...(!extractedText ? { evaluateSessionIntent: false } : {}),
     ...(imageKeys.length > 0 ? { imageKeys } : {}),
   };
 }

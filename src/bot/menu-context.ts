@@ -47,10 +47,6 @@ class MenuContextStore {
     return menu;
   }
 
-  hasPending(chatId: string): boolean {
-    return this.contexts.has(chatId);
-  }
-
   get(chatId: string): MenuContext | null {
     const context = this.contexts.get(chatId);
     if (!context) {
@@ -70,10 +66,6 @@ class MenuContextStore {
   }
 
   resolve(chatId: string, input: string): MenuSelectionResult | null {
-    if (!isMenuSelectionInput(input)) {
-      return null;
-    }
-
     const rawContext = this.contexts.get(chatId);
     if (!rawContext) {
       return null;
@@ -82,6 +74,10 @@ class MenuContextStore {
     if (rawContext.expiresAt <= Date.now()) {
       this.contexts.delete(chatId);
       return { kind: 'expired' };
+    }
+
+    if (!isMenuSelectionInput(input)) {
+      return null;
     }
 
     if (input === '0') {

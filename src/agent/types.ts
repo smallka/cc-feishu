@@ -1,6 +1,6 @@
 import type { SessionSummary } from './session-history';
 
-export type OnResponseCallback = (text: string) => void | Promise<void>;
+export type OnResponseCallback = (text: string) => void;
 export type OnErrorCallback = (error: Error) => void;
 export type ActivityPhase =
   | 'received'
@@ -23,7 +23,6 @@ export interface ActivityEvent {
 export type OnActivityCallback = (event?: ActivityEvent) => void;
 
 export interface SendMessageOptions {
-  evaluateSessionIntent?: boolean;
   onActivity?: OnActivityCallback;
   onComplete?: () => Promise<void>;
   imagePaths?: string[];
