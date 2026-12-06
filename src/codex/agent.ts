@@ -66,17 +66,9 @@ export class CodexAgent implements ChatAgent {
       messageText: text,
     });
 
+    let result;
     try {
-      const result = await this.session.sendMessage(text, options);
-      this.initialized = true;
-      logger.info('[CodexAgent] Received response', {
-        chatId: this.chatId,
-        agentId: this.agentId,
-        threadId: result.threadId,
-        textLength: result.text.length,
-        responseText: result.text,
-      });
-      this.onResponseCallback?.(result.text);
+      result = await this.session.sendMessage(text, options);
     } catch (error) {
       if (error instanceof TurnAbortedError) {
         logger.info('[CodexAgent] Turn aborted', {
@@ -96,6 +88,27 @@ export class CodexAgent implements ChatAgent {
 
       await this.destroy(error as Error);
       throw error;
+    }
+
+    this.initialized = true;
+    const responseText = result.text.trim() ? result.text : '已完成处理，但模型未返回文本内容。';
+    logger.info('[CodexAgent] Received response', {
+      chatId: this.chatId,
+      agentId: this.agentId,
+      threadId: result.threadId,
+      textLength: responseText.length,
+      responseText,
+    });
+    if (this.onResponseCallback) {
+      try {
+        await this.onResponseCallback(responseText);
+      } catch (callbackError) {
+        logger.error('[CodexAgent] Error in onResponse callback', {
+          chatId: this.chatId,
+          agentId: this.agentId,
+          error: callbackError,
+        });
+      }
     }
   }
 

@@ -7,16 +7,75 @@ import logger from '../utils/logger';
 const FEISHU_MEDIA_DIR = path.resolve(process.cwd(), 'tmp', 'feishu-media');
 const DEFAULT_MEDIA_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_MEDIA_MAX_FILES = 200;
+const DEFAULT_SEND_TIMEOUT_MS = 15_000;
+const DEFAULT_REACTION_TIMEOUT_MS = 5_000;
 const INLINE_CODE_WRAPPED_URL_RE = /(^|[^`])`(https?:\/\/[^\s`]+)`(?=($|[^\w/=&?#%.-]))/g;
+
+export class FeishuApiError extends Error {
+  readonly code: number | string;
+  readonly msg: string;
+  readonly action: string;
+
+  constructor(action: string, code: number | string, msg?: string) {
+    const detail = msg?.trim() ? `: ${msg.trim()}` : '';
+    super(`${action} failed with Feishu code ${code}${detail}`);
+    this.name = 'FeishuApiError';
+    this.action = action;
+    this.code = code;
+    this.msg = msg ?? '';
+  }
+}
+
+function assertFeishuResponseOk(response: unknown, action: string): void {
+  if (!response || typeof response !== 'object') {
+    return;
+  }
+
+  const record = response as { code?: unknown; msg?: unknown };
+  if (record.code === undefined || record.code === null || record.code === 0 || record.code === '0') {
+    return;
+  }
+
+  const code = typeof record.code === 'number' || typeof record.code === 'string'
+    ? record.code
+    : String(record.code);
+  const msg = typeof record.msg === 'string' ? record.msg : '';
+  throw new FeishuApiError(action, code, msg);
+}
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    return promise;
+  }
+
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(`${label} timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+  });
+
+  return Promise.race([promise, timeoutPromise]).finally(() => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  });
+}
 
 class MessageService {
   async addReaction(messageId: string, emojiType: string): Promise<string | null> {
     try {
       const client = feishuClient.getClient();
-      const res = await (client.im.messageReaction as any).create({
-        path: { message_id: messageId },
-        data: { reaction_type: { emoji_type: emojiType } },
-      });
+      const res = await withTimeout(
+        (client.im.messageReaction as any).create({
+          path: { message_id: messageId },
+          data: { reaction_type: { emoji_type: emojiType } },
+        }),
+        DEFAULT_REACTION_TIMEOUT_MS,
+        'Feishu addReaction',
+      ) as any;
+      assertFeishuResponseOk(res, 'Feishu addReaction');
       return res?.data?.reaction_id ?? null;
     } catch (error) {
       logger.warn('Failed to add reaction', { messageId, emojiType, error });
@@ -27,9 +86,14 @@ class MessageService {
   async removeReaction(messageId: string, reactionId: string): Promise<void> {
     try {
       const client = feishuClient.getClient();
-      await (client.im.messageReaction as any).delete({
-        path: { message_id: messageId, reaction_id: reactionId },
-      });
+      const res = await withTimeout(
+        (client.im.messageReaction as any).delete({
+          path: { message_id: messageId, reaction_id: reactionId },
+        }),
+        DEFAULT_REACTION_TIMEOUT_MS,
+        'Feishu removeReaction',
+      );
+      assertFeishuResponseOk(res, 'Feishu removeReaction');
     } catch (error) {
       logger.warn('Failed to remove reaction', { messageId, reactionId, error });
     }
@@ -39,16 +103,21 @@ class MessageService {
     try {
       const client = feishuClient.getClient();
 
-      await client.im.message.create({
-        params: {
-          receive_id_type: 'chat_id',
-        },
-        data: {
-          receive_id: chatId,
-          msg_type: 'text',
-          content: JSON.stringify({ text }),
-        },
-      });
+      const res = await withTimeout(
+        client.im.message.create({
+          params: {
+            receive_id_type: 'chat_id',
+          },
+          data: {
+            receive_id: chatId,
+            msg_type: 'text',
+            content: JSON.stringify({ text }),
+          },
+        }),
+        DEFAULT_SEND_TIMEOUT_MS,
+        'Feishu sendTextMessage',
+      );
+      assertFeishuResponseOk(res, 'Feishu sendTextMessage');
 
       logger.info('Text message sent', { chatId, text });
     } catch (error) {
@@ -62,26 +131,31 @@ class MessageService {
       const client = feishuClient.getClient();
       const normalizedMarkdown = normalizeFeishuMarkdown(markdown);
 
-      await client.im.message.create({
-        params: {
-          receive_id_type: 'chat_id',
-        },
-        data: {
-          receive_id: chatId,
-          msg_type: 'interactive',
-          content: JSON.stringify({
-            config: {
-              wide_screen_mode: true,
-            },
-            elements: [
-              {
-                tag: 'markdown',
-                content: normalizedMarkdown,
+      const res = await withTimeout(
+        client.im.message.create({
+          params: {
+            receive_id_type: 'chat_id',
+          },
+          data: {
+            receive_id: chatId,
+            msg_type: 'interactive',
+            content: JSON.stringify({
+              config: {
+                wide_screen_mode: true,
               },
-            ],
-          }),
-        },
-      });
+              elements: [
+                {
+                  tag: 'markdown',
+                  content: normalizedMarkdown,
+                },
+              ],
+            }),
+          },
+        }),
+        DEFAULT_SEND_TIMEOUT_MS,
+        'Feishu sendCardMessage',
+      );
+      assertFeishuResponseOk(res, 'Feishu sendCardMessage');
 
       logger.info('Card message sent', {
         chatId,

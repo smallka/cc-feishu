@@ -1,6 +1,7 @@
 import type { AgentProvider } from '../config';
 
 const MENU_TTL_MS = 60_000;
+const EXPIRED_NOTICE_WINDOW_MS = 5 * 60_000;
 
 export type MenuAction =
   | { type: 'resume_session'; sessionId: string; cwd: string }
@@ -35,48 +36,68 @@ export function isMenuSelectionInput(input: string): boolean {
   return /^\d+$/.test(input);
 }
 
-class MenuContextStore {
+export interface MenuContextStoreOptions {
+  ttlMs?: number;
+  expiredNoticeWindowMs?: number;
+  now?: () => number;
+}
+
+export class MenuContextStore {
   private readonly contexts = new Map<string, MenuContext>();
+  private readonly expiredMenus = new Map<string, number>();
+  private readonly ttlMs: number;
+  private readonly expiredNoticeWindowMs: number;
+  private readonly now: () => number;
+
+  constructor(options: MenuContextStoreOptions = {}) {
+    this.ttlMs = options.ttlMs ?? MENU_TTL_MS;
+    this.expiredNoticeWindowMs = options.expiredNoticeWindowMs ?? EXPIRED_NOTICE_WINDOW_MS;
+    this.now = options.now ?? (() => Date.now());
+  }
 
   set(chatId: string, context: Omit<MenuContext, 'expiresAt'>): MenuContext {
+    const currentNow = this.now();
+    this.sweepExpired(currentNow);
+    this.expiredMenus.delete(chatId);
     const menu: MenuContext = {
       ...context,
-      expiresAt: Date.now() + MENU_TTL_MS,
+      expiresAt: currentNow + this.ttlMs,
     };
     this.contexts.set(chatId, menu);
     return menu;
   }
 
+  hasPending(chatId: string): boolean {
+    const currentNow = this.now();
+    this.pruneChat(chatId, currentNow);
+    return this.contexts.has(chatId) || this.expiredMenus.has(chatId);
+  }
+
   get(chatId: string): MenuContext | null {
-    const context = this.contexts.get(chatId);
-    if (!context) {
-      return null;
-    }
-
-    if (context.expiresAt <= Date.now()) {
-      this.contexts.delete(chatId);
-      return null;
-    }
-
-    return context;
+    const currentNow = this.now();
+    this.pruneChat(chatId, currentNow);
+    return this.contexts.get(chatId) ?? null;
   }
 
   clear(chatId: string): void {
     this.contexts.delete(chatId);
+    this.expiredMenus.delete(chatId);
   }
 
   resolve(chatId: string, input: string): MenuSelectionResult | null {
-    const rawContext = this.contexts.get(chatId);
-    if (!rawContext) {
+    if (!isMenuSelectionInput(input)) {
       return null;
     }
 
-    if (rawContext.expiresAt <= Date.now()) {
-      this.contexts.delete(chatId);
-      return { kind: 'expired' };
-    }
+    const currentNow = this.now();
+    this.pruneChat(chatId, currentNow);
 
-    if (!isMenuSelectionInput(input)) {
+    const activeContext = this.contexts.get(chatId);
+    if (!activeContext) {
+      if (this.expiredMenus.has(chatId)) {
+        this.expiredMenus.delete(chatId);
+        return { kind: 'expired' };
+      }
       return null;
     }
 
@@ -86,11 +107,11 @@ class MenuContextStore {
     }
 
     const index = Number.parseInt(input, 10);
-    const item = rawContext.items.find(entry => entry.index === index);
+    const item = activeContext.items.find(entry => entry.index === index);
     if (!item) {
       return {
         kind: 'invalid',
-        validChoices: rawContext.items.map(entry => entry.index),
+        validChoices: activeContext.items.map(entry => entry.index),
       };
     }
 
@@ -99,6 +120,35 @@ class MenuContextStore {
       kind: 'selected',
       action: item.action,
     };
+  }
+
+  private pruneChat(chatId: string, currentNow: number): void {
+    const context = this.contexts.get(chatId);
+    if (context && context.expiresAt <= currentNow) {
+      this.contexts.delete(chatId);
+      const expiredNoticeUntil = context.expiresAt + this.expiredNoticeWindowMs;
+      if (currentNow < expiredNoticeUntil) {
+        this.expiredMenus.set(chatId, expiredNoticeUntil);
+      } else {
+        this.expiredMenus.delete(chatId);
+      }
+    }
+
+    const expiredNoticeUntil = this.expiredMenus.get(chatId);
+    if (expiredNoticeUntil !== undefined && expiredNoticeUntil <= currentNow) {
+      this.expiredMenus.delete(chatId);
+    }
+  }
+
+  private sweepExpired(currentNow: number): void {
+    for (const chatId of Array.from(this.contexts.keys())) {
+      this.pruneChat(chatId, currentNow);
+    }
+    for (const [chatId, expiredNoticeUntil] of this.expiredMenus.entries()) {
+      if (expiredNoticeUntil <= currentNow) {
+        this.expiredMenus.delete(chatId);
+      }
+    }
   }
 }
 

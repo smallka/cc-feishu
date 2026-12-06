@@ -52,6 +52,7 @@ interface ActiveTaskProgress {
 export class ChatWorkloadQueue<TTask> {
   private readonly queuedTasks = new Map<string, TTask[]>();
   private readonly activeProcessors = new Map<string, Promise<void>>();
+  private readonly pausedChats = new Map<string, number>();
   private readonly describeTask: (task: TTask) => ChatWorkloadDescription;
   private readonly processTask: (task: TTask, context: ChatWorkloadProcessorContext) => Promise<void>;
   private readonly stalledTaskHeartbeatNotifier?: (chatId: string, text: string) => Promise<void>;
@@ -99,6 +100,37 @@ export class ChatWorkloadQueue<TTask> {
     const droppedCount = queue.length;
     this.queuedTasks.delete(chatId);
     return droppedCount;
+  }
+
+  pauseChat(chatId: string): void {
+    const nextCount = (this.pausedChats.get(chatId) ?? 0) + 1;
+    this.pausedChats.set(chatId, nextCount);
+  }
+
+  resumeChat(chatId: string): void {
+    const currentCount = this.pausedChats.get(chatId) ?? 0;
+    if (currentCount <= 1) {
+      this.pausedChats.delete(chatId);
+      if (this.hasQueuedMessages(chatId)) {
+        this.scheduleChatProcessor(chatId);
+      }
+      return;
+    }
+
+    this.pausedChats.set(chatId, currentCount - 1);
+  }
+
+  isChatPaused(chatId: string): boolean {
+    return (this.pausedChats.get(chatId) ?? 0) > 0;
+  }
+
+  async runWithChatPaused<T>(chatId: string, fn: () => Promise<T>): Promise<T> {
+    this.pauseChat(chatId);
+    try {
+      return await fn();
+    } finally {
+      this.resumeChat(chatId);
+    }
   }
 
   getChatQueueLength(chatId: string): number {
@@ -150,13 +182,13 @@ export class ChatWorkloadQueue<TTask> {
   }
 
   private scheduleChatProcessor(chatId: string): void {
-    if (this.activeProcessors.has(chatId)) {
+    if (this.isChatPaused(chatId) || this.activeProcessors.has(chatId)) {
       return;
     }
 
     const processor = this.processChatQueue(chatId).finally(() => {
       this.activeProcessors.delete(chatId);
-      if (this.hasQueuedMessages(chatId)) {
+      if (!this.isChatPaused(chatId) && this.hasQueuedMessages(chatId)) {
         this.scheduleChatProcessor(chatId);
       }
     });
@@ -166,6 +198,10 @@ export class ChatWorkloadQueue<TTask> {
 
   private async processChatQueue(chatId: string): Promise<void> {
     while (true) {
+      if (this.isChatPaused(chatId)) {
+        return;
+      }
+
       const task = this.dequeueTask(chatId);
       if (!task) {
         return;

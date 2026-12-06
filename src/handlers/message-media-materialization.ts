@@ -7,6 +7,8 @@ import type { MessageEvent, ParsedMessageTask } from './message-intake';
 type MediaTaskType = 'image' | 'file';
 
 export interface QueuedMessageTask {
+  evaluateSessionIntent?: boolean;
+  controlGeneration?: number;
   data: MessageEvent;
   text: string;
   messageType: string;
@@ -119,7 +121,7 @@ async function materializeFileTask(task: ParsedMessageTask): Promise<QueuedMessa
 
   try {
     const filePath = await messageService.downloadMessageFile(message.message_id, fileKey, fileName);
-    return createQueuedTask(task, buildFilePrompt(filePath, fileName));
+    return createQueuedTask({ ...task, evaluateSessionIntent: false }, buildFilePrompt(filePath, fileName));
   } catch (error) {
     logger.error('Failed to download file message resource', {
       messageId: message.message_id,
@@ -138,6 +140,7 @@ function createQueuedTask(task: ParsedMessageTask, text: string, imagePaths?: st
     data: task.data,
     text,
     messageType: task.messageType,
+    ...(task.evaluateSessionIntent !== undefined ? { evaluateSessionIntent: task.evaluateSessionIntent } : {}),
     imagePaths,
     enqueuedAt: Date.now(),
   };

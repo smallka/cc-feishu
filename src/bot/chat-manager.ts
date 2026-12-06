@@ -64,6 +64,18 @@ export interface SessionSnapshot {
   total: number;
 }
 
+export interface ResumeSessionOptions {
+  expectedCwd?: string;
+  expectedControlGeneration?: number;
+  beforeCommit?: () => Promise<number> | number;
+}
+
+const DEFAULT_DELIVERY_TIMEOUT_MS = 15_000;
+const DEFAULT_CHUNK_DELAY_MS = 220;
+const DEFAULT_RATE_LIMIT_RETRY_BASE_DELAY_MS = 300;
+const DEFAULT_MAX_RATE_LIMIT_RETRIES = 2;
+const EMPTY_RESPONSE_FALLBACK = '已完成处理，但模型未返回文本内容。';
+
 type AgentFactory = (options: CreateAgentOptions) => ChatAgent;
 type TimeoutHandle = ReturnType<typeof setTimeout>;
 type SessionDecisionNotifier = (chatId: string, text: string) => Promise<void>;
@@ -77,6 +89,10 @@ interface ChatManagerOptions {
   defaultProvider?: AgentProvider;
   agentFactory?: AgentFactory;
   agentIdleTtlMs?: number;
+  deliveryTimeoutMs?: number;
+  chunkDelayMs?: number;
+  rateLimitRetryBaseDelayMs?: number;
+  maxRateLimitRetries?: number;
   now?: () => number;
   setTimeoutFn?: (callback: () => void, delayMs: number) => TimeoutHandle;
   clearTimeoutFn?: (handle: TimeoutHandle) => void;
@@ -85,6 +101,64 @@ interface ChatManagerOptions {
   agySessionListProvider?: AgySessionListProvider;
   agyModelListProvider?: AgyModelListProvider;
   agyCatalogProvider?: AgyCatalogProvider;
+}
+
+export function splitTextIntoChunks(text: string, maxLen: number): string[] {
+  if (!text) {
+    return [];
+  }
+
+  const safeMaxLen = Math.max(2, Math.floor(maxLen));
+  const chunks: string[] = [];
+
+  for (let i = 0; i < text.length;) {
+    let end = Math.min(i + safeMaxLen, text.length);
+    if (
+      end < text.length
+      && text.charCodeAt(end - 1) >= 0xD800 && text.charCodeAt(end - 1) <= 0xDBFF
+      && text.charCodeAt(end) >= 0xDC00 && text.charCodeAt(end) <= 0xDFFF
+    ) {
+      end -= 1;
+    }
+
+    chunks.push(text.slice(i, end));
+    i = end;
+  }
+
+  return chunks;
+}
+
+export function isFeishuRateLimitError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') {
+    return false;
+  }
+
+  const record = error as {
+    status?: unknown;
+    code?: unknown;
+    msg?: unknown;
+    message?: unknown;
+    response?: {
+      status?: unknown;
+      data?: {
+        code?: unknown;
+        msg?: unknown;
+      };
+    };
+  };
+
+  const status = record.response?.status ?? record.status;
+  if (status === 429) {
+    return true;
+  }
+
+  const code = record.response?.data?.code ?? record.code;
+  if (code === 99991400 || code === '99991400' || code === 230020 || code === '230020') {
+    return true;
+  }
+
+  const message = `${record.message ?? ''} ${record.msg ?? ''} ${record.response?.data?.msg ?? ''}`;
+  return /rate\s*limit|too many requests|frequency\s*limit|\b429\b|99991400|230020/i.test(message);
 }
 
 function formatDuration(seconds: number): string {
@@ -157,6 +231,10 @@ export class ChatManager {
   private readonly agentFactory: AgentFactory;
   private readonly startTime: number;
   private readonly agentIdleTtlMs: number;
+  private readonly deliveryTimeoutMs: number;
+  private readonly chunkDelayMs: number;
+  private readonly rateLimitRetryBaseDelayMs: number;
+  private readonly maxRateLimitRetries: number;
   private readonly now: () => number;
   private readonly setTimeoutFn: (callback: () => void, delayMs: number) => TimeoutHandle;
   private readonly clearTimeoutFn: (handle: TimeoutHandle) => void;
@@ -166,6 +244,14 @@ export class ChatManager {
   private readonly agyModelListProvider?: AgyModelListProvider;
   private readonly agyCatalogProvider: AgyCatalogProvider;
   private readonly idleTimers = new Map<string, TimeoutHandle>();
+  private readonly controlGenerations = new Map<string, number>();
+  private readonly chatMutationQueues = new Map<string, Promise<void>>();
+  private readonly activeActivities = new Map<string, {
+    agent: ChatAgent;
+    controlGeneration: number;
+    onActivity: SendMessageOptions['onActivity'];
+  }>();
+  private readonly failedDestroyAgents = new Set<ChatAgent>();
 
   constructor(options: ChatManagerOptions = {}) {
     this.bindingStore = options.bindingStore ?? chatBindingStore;
@@ -173,6 +259,10 @@ export class ChatManager {
     this.defaultProvider = options.defaultProvider ?? config.agent.provider;
     this.agentFactory = options.agentFactory ?? createAgent;
     this.agentIdleTtlMs = options.agentIdleTtlMs ?? config.agent.idleTtlMs;
+    this.deliveryTimeoutMs = options.deliveryTimeoutMs ?? DEFAULT_DELIVERY_TIMEOUT_MS;
+    this.chunkDelayMs = options.chunkDelayMs ?? DEFAULT_CHUNK_DELAY_MS;
+    this.rateLimitRetryBaseDelayMs = options.rateLimitRetryBaseDelayMs ?? DEFAULT_RATE_LIMIT_RETRY_BASE_DELAY_MS;
+    this.maxRateLimitRetries = options.maxRateLimitRetries ?? DEFAULT_MAX_RATE_LIMIT_RETRIES;
     this.now = options.now ?? (() => Date.now());
     this.setTimeoutFn = options.setTimeoutFn ?? setTimeout;
     this.clearTimeoutFn = options.clearTimeoutFn ?? clearTimeout;
@@ -183,6 +273,10 @@ export class ChatManager {
     this.agyModelListProvider = options.agyModelListProvider;
     this.agyCatalogProvider = options.agyCatalogProvider ?? fetchAgyCatalogSnapshot;
     this.startTime = this.now();
+  }
+
+  getControlGeneration(chatId: string): number {
+    return this.controlGenerations.get(chatId) ?? 0;
   }
 
   async start(): Promise<void> {
@@ -372,6 +466,7 @@ export class ChatManager {
     }
 
     const provider = this.getChatProvider(chatId);
+    const startGeneration = this.getControlGeneration(chatId);
     if (!getProviderCapabilities(provider).supportsModeSelection) {
       throw new Error(`当前 provider (${provider}) 暂不支持 /mode 切换。`);
     }
@@ -382,14 +477,13 @@ export class ChatManager {
     }
 
     const validModes = await this.getAvailableModes(chatId);
+    this.assertSettingContextCurrent(chatId, startGeneration, provider, agent);
     if (validModes.length > 0 && !validModes.some((item) => item.modeId === normalizedMode)) {
       const choices = validModes.map((item) => item.modeId).join(' / ');
       throw new Error(`不支持的模式 "${normalizedMode}"，可选模式: ${choices}`);
     }
 
     const previousMode = this.getCurrentMode(chatId);
-    const data = this.getHydratedChatData(chatId);
-    const cwd = data?.cwd ?? this.getStoredCwd(chatId) ?? this.defaultCwd;
     let appliedImmediately = false;
 
     if (agent?.isAlive() && typeof agent.setMode === 'function') {
@@ -397,18 +491,22 @@ export class ChatManager {
       appliedImmediately = true;
     }
 
+    this.assertSettingContextCurrent(chatId, startGeneration, provider, agent);
+
+    const latestData = this.getHydratedChatData(chatId);
+    const cwd = latestData?.cwd ?? this.getStoredCwd(chatId) ?? this.defaultCwd;
     this.saveChatData(chatId, {
-      ...data,
+      ...latestData,
       cwd,
       provider,
-      sessionId: data?.sessionId ?? agent?.getSessionId(),
+      sessionId: latestData?.sessionId ?? agent?.getSessionId(),
       modeOverride: normalizedMode,
-      implicitResumeAllowed: data?.implicitResumeAllowed ?? true,
-      sessionNotified: data?.sessionNotified ?? false,
-      lastActiveAt: data?.lastActiveAt,
+      implicitResumeAllowed: latestData?.implicitResumeAllowed ?? true,
+      sessionNotified: latestData?.sessionNotified ?? false,
+      lastActiveAt: latestData?.lastActiveAt,
     });
 
-    if (agent?.isAlive()) {
+    if (agent?.isAlive() && this.agents.get(chatId) === agent) {
       this.scheduleIdleReclaim(chatId, agent);
     }
 
@@ -477,6 +575,7 @@ export class ChatManager {
     }
 
     const provider = this.getChatProvider(chatId);
+    const startGeneration = this.getControlGeneration(chatId);
     if (!getProviderCapabilities(provider).supportsThoughtLevel) {
       throw new Error(`当前 provider (${provider}) 暂不支持 /think（/effort）切换思考强度。`);
     }
@@ -487,36 +586,39 @@ export class ChatManager {
     }
 
     const validLevels = await this.getAvailableThoughtLevels(chatId);
+    this.assertSettingContextCurrent(chatId, startGeneration, provider, agent);
     if (validLevels.length > 0 && !validLevels.some((item) => item.value === normalizedLevel)) {
       const choices = validLevels.map((item) => item.value).join(' / ');
       throw new Error(`当前模型不支持思考强度 "${normalizedLevel}"，可选值: ${choices}`);
     }
 
     const previousLevel = this.getCurrentThoughtLevel(chatId);
-    const data = this.getHydratedChatData(chatId);
-    const cwd = data?.cwd ?? this.getStoredCwd(chatId) ?? this.defaultCwd;
     let appliedImmediately = false;
-    let nextModelOverride = data?.modelOverride;
+    let nextModelOverride: string | undefined;
 
     if (agent?.isAlive() && typeof agent.setThoughtLevel === 'function') {
       await agent.setThoughtLevel(normalizedLevel);
       appliedImmediately = true;
-      nextModelOverride = agent.getCurrentModel?.() ?? nextModelOverride;
+      nextModelOverride = agent.getCurrentModel?.();
     }
 
+    this.assertSettingContextCurrent(chatId, startGeneration, provider, agent);
+
+    const latestData = this.getHydratedChatData(chatId);
+    const cwd = latestData?.cwd ?? this.getStoredCwd(chatId) ?? this.defaultCwd;
     this.saveChatData(chatId, {
-      ...data,
+      ...latestData,
       cwd,
       provider,
-      sessionId: data?.sessionId ?? agent?.getSessionId(),
-      modelOverride: nextModelOverride,
+      sessionId: latestData?.sessionId ?? agent?.getSessionId(),
+      modelOverride: nextModelOverride ?? latestData?.modelOverride,
       thoughtLevelOverride: normalizedLevel,
-      implicitResumeAllowed: data?.implicitResumeAllowed ?? true,
-      sessionNotified: data?.sessionNotified ?? false,
-      lastActiveAt: data?.lastActiveAt,
+      implicitResumeAllowed: latestData?.implicitResumeAllowed ?? true,
+      sessionNotified: latestData?.sessionNotified ?? false,
+      lastActiveAt: latestData?.lastActiveAt,
     });
 
-    if (agent?.isAlive()) {
+    if (agent?.isAlive() && this.agents.get(chatId) === agent) {
       this.scheduleIdleReclaim(chatId, agent);
     }
 
@@ -577,6 +679,7 @@ export class ChatManager {
     }
 
     const provider = this.getChatProvider(chatId);
+    const startGeneration = this.getControlGeneration(chatId);
     if (!getProviderCapabilities(provider).supportsModelSelection) {
       throw new Error(`当前 provider (${provider}) 暂不支持 /model 动态切换。`);
     }
@@ -587,17 +690,15 @@ export class ChatManager {
     }
 
     const previousModel = this.getCurrentModel(chatId);
-    const data = this.getHydratedChatData(chatId);
-    const cwd = data?.cwd ?? this.getStoredCwd(chatId) ?? this.defaultCwd;
     let appliedImmediately = false;
     let effectiveModelId = normalizedModel;
-    let effectiveThoughtLevel = data?.thoughtLevelOverride;
+    let effectiveThoughtLevel: string | undefined;
 
     if (agent?.isAlive() && typeof agent.setModel === 'function') {
       await agent.setModel(normalizedModel);
       appliedImmediately = true;
       effectiveModelId = agent.getCurrentModel?.() ?? normalizedModel;
-      effectiveThoughtLevel = agent.getCurrentThoughtLevel?.() ?? effectiveThoughtLevel;
+      effectiveThoughtLevel = agent.getCurrentThoughtLevel?.();
     } else if (provider === 'agy') {
       const cached = getCachedAgyCatalogSnapshot();
       const hasKnownCatalog = Boolean(
@@ -612,19 +713,23 @@ export class ChatManager {
       }
     }
 
+    this.assertSettingContextCurrent(chatId, startGeneration, provider, agent);
+
+    const latestData = this.getHydratedChatData(chatId);
+    const cwd = latestData?.cwd ?? this.getStoredCwd(chatId) ?? this.defaultCwd;
     this.saveChatData(chatId, {
-      ...data,
+      ...latestData,
       cwd,
       provider,
-      sessionId: data?.sessionId ?? agent?.getSessionId(),
+      sessionId: latestData?.sessionId ?? agent?.getSessionId(),
       modelOverride: effectiveModelId,
-      thoughtLevelOverride: effectiveThoughtLevel,
-      implicitResumeAllowed: data?.implicitResumeAllowed ?? true,
-      sessionNotified: data?.sessionNotified ?? false,
-      lastActiveAt: data?.lastActiveAt,
+      thoughtLevelOverride: effectiveThoughtLevel ?? latestData?.thoughtLevelOverride,
+      implicitResumeAllowed: latestData?.implicitResumeAllowed ?? true,
+      sessionNotified: latestData?.sessionNotified ?? false,
+      lastActiveAt: latestData?.lastActiveAt,
     });
 
-    if (agent?.isAlive()) {
+    if (agent?.isAlive() && this.agents.get(chatId) === agent) {
       this.scheduleIdleReclaim(chatId, agent);
     }
 
@@ -644,9 +749,33 @@ export class ChatManager {
   }
 
   async sendMessage(chatId: string, text: string, options?: SendMessageOptions): Promise<void> {
-    const sessionDecision = await this.applySessionDecision(chatId, text);
+    const expectedControlGen = options?.expectedControlGeneration ?? this.getControlGeneration(chatId);
+    if (this.getControlGeneration(chatId) !== expectedControlGen) {
+      logger.debug('[ChatManager] Skipping stale message before session decision', {
+        chatId,
+        expectedControlGen,
+        currentControlGen: this.getControlGeneration(chatId),
+      });
+      return;
+    }
+
+    const sessionDecision = await this.applySessionDecision(
+      chatId,
+      text,
+      options?.evaluateSessionIntent,
+      expectedControlGen,
+    );
+    if (!sessionDecision || this.getControlGeneration(chatId) !== expectedControlGen) {
+      logger.debug('[ChatManager] Skipping stale message after session decision', {
+        chatId,
+        expectedControlGen,
+        currentControlGen: this.getControlGeneration(chatId),
+      });
+      return;
+    }
+
     const provider = this.getChatProvider(chatId);
-    const agent = this.getOrCreateAgent(chatId);
+    const agent = this.getOrCreateAgent(chatId, expectedControlGen);
     this.cancelIdleTimer(chatId);
     this.touchChat(chatId, agent);
     logger.info('[ChatManager] Sending message', {
@@ -658,16 +787,34 @@ export class ChatManager {
       messageLength: text.length,
       messageText: text,
     });
+    const activity = {
+      agent,
+      controlGeneration: expectedControlGen,
+      onActivity: options?.onActivity,
+    };
+    this.activeActivities.set(chatId, activity);
     try {
       await agent.sendMessage(text, options);
     } catch (error) {
-      if (error instanceof AgyInvalidModelError) {
+      if (
+        this.agents.get(chatId) === agent
+        && this.getControlGeneration(chatId) === expectedControlGen
+        && error instanceof AgyInvalidModelError
+      ) {
         this.clearModelOverride(chatId, error.modelId);
       }
       throw error;
     } finally {
-      this.touchChat(chatId, agent);
-      this.scheduleIdleReclaim(chatId, agent);
+      if (this.activeActivities.get(chatId) === activity) {
+        this.activeActivities.delete(chatId);
+      }
+      if (
+        this.agents.get(chatId) === agent
+        && this.getControlGeneration(chatId) === expectedControlGen
+      ) {
+        this.touchChat(chatId, agent);
+        this.scheduleIdleReclaim(chatId, agent);
+      }
     }
   }
 
@@ -695,81 +842,146 @@ export class ChatManager {
   }
 
   async switchCwd(chatId: string, newCwd: string): Promise<void> {
-    const data = this.getHydratedChatData(chatId);
-    const currentBindingCwd = this.getStoredCwd(chatId);
-    const currentCwd = data?.cwd ?? currentBindingCwd ?? this.defaultCwd;
-    const provider = data?.provider ?? this.defaultProvider;
-    if (currentCwd === newCwd && currentBindingCwd === newCwd) {
-      logger.debug('[ChatManager] Cwd unchanged, skipping switch', { chatId, cwd: newCwd });
-      return;
-    }
+    await this.withChatMutationLock(chatId, async () => {
+      const data = this.getHydratedChatData(chatId);
+      const currentBindingCwd = this.getStoredCwd(chatId);
+      const currentCwd = data?.cwd ?? currentBindingCwd ?? this.defaultCwd;
+      const provider = data?.provider ?? this.defaultProvider;
+      if (currentCwd === newCwd) {
+        if (currentBindingCwd !== newCwd) {
+          this.bindingStore.set(chatId, newCwd);
+          logger.info('[ChatManager] Persisted binding for current cwd without resetting agent', {
+            chatId,
+            cwd: newCwd,
+            provider,
+          });
+        } else {
+          logger.debug('[ChatManager] Cwd unchanged, skipping switch', { chatId, cwd: newCwd });
+        }
+        return;
+      }
 
-    await this.destroyAgent(chatId, 'switching cwd');
-    this.bindingStore.set(chatId, newCwd);
-    this.saveChatData(chatId, {
-      cwd: newCwd,
-      provider,
-      sessionId: undefined,
-      modelOverride: data?.modelOverride,
-      modeOverride: data?.modeOverride,
-      thoughtLevelOverride: data?.thoughtLevelOverride,
-      implicitResumeAllowed: true,
-      sessionNotified: false,
-      lastActiveAt: this.now(),
+      const oldAgent = this.detachAgent(chatId);
+      this.bumpControlGeneration(chatId);
+      this.bindingStore.set(chatId, newCwd);
+      this.saveChatData(chatId, {
+        cwd: newCwd,
+        provider,
+        sessionId: undefined,
+        modelOverride: data?.modelOverride,
+        modeOverride: data?.modeOverride,
+        thoughtLevelOverride: data?.thoughtLevelOverride,
+        implicitResumeAllowed: true,
+        sessionNotified: false,
+        lastActiveAt: this.now(),
+      });
+      await this.destroyDetachedAgent(chatId, oldAgent, 'switching cwd', provider);
+      logger.info('[ChatManager] Switched cwd', { chatId, oldCwd: currentCwd, newCwd, provider });
     });
-    logger.info('[ChatManager] Switched cwd', { chatId, oldCwd: currentCwd, newCwd, provider });
+  }
+
+  async bindCwdIfUnbound(chatId: string, newCwd: string): Promise<{ committed: boolean; cwd: string }> {
+    return this.withChatMutationLock(chatId, async () => {
+      const existingBindingCwd = this.getStoredCwd(chatId);
+      if (existingBindingCwd) {
+        logger.info('[ChatManager] Skipping auto-bind commit because binding already exists', {
+          chatId,
+          existingCwd: existingBindingCwd,
+          attemptedCwd: newCwd,
+        });
+        return { committed: false, cwd: existingBindingCwd };
+      }
+
+      const data = this.getHydratedChatData(chatId);
+      const currentCwd = data?.cwd ?? this.defaultCwd;
+      const provider = data?.provider ?? this.defaultProvider;
+      if (currentCwd === newCwd) {
+        this.bindingStore.set(chatId, newCwd);
+        logger.info('[ChatManager] Persisted auto-bind for current cwd without resetting agent', {
+          chatId,
+          cwd: newCwd,
+          provider,
+        });
+        return { committed: true, cwd: newCwd };
+      }
+
+      const oldAgent = this.detachAgent(chatId);
+      this.bumpControlGeneration(chatId);
+      this.bindingStore.set(chatId, newCwd);
+      this.saveChatData(chatId, {
+        cwd: newCwd,
+        provider,
+        sessionId: undefined,
+        modelOverride: data?.modelOverride,
+        modeOverride: data?.modeOverride,
+        thoughtLevelOverride: data?.thoughtLevelOverride,
+        implicitResumeAllowed: true,
+        sessionNotified: false,
+        lastActiveAt: this.now(),
+      });
+      await this.destroyDetachedAgent(chatId, oldAgent, 'auto-binding cwd', provider);
+      logger.info('[ChatManager] Auto-bound cwd', { chatId, oldCwd: currentCwd, newCwd, provider });
+      return { committed: true, cwd: newCwd };
+    });
   }
 
   async switchProvider(chatId: string, provider: AgentProvider): Promise<{ changed: boolean; cwd: string }> {
-    const data = this.getHydratedChatData(chatId);
-    const currentProvider = data?.provider ?? this.defaultProvider;
-    const cwd = data?.cwd ?? this.getStoredCwd(chatId) ?? this.defaultCwd;
+    return this.withChatMutationLock(chatId, async () => {
+      const data = this.getHydratedChatData(chatId);
+      const currentProvider = data?.provider ?? this.defaultProvider;
+      const cwd = data?.cwd ?? this.getStoredCwd(chatId) ?? this.defaultCwd;
 
-    if (currentProvider === provider) {
-      logger.debug('[ChatManager] Provider unchanged, skipping switch', { chatId, provider });
-      return { changed: false, cwd };
-    }
+      if (currentProvider === provider) {
+        logger.debug('[ChatManager] Provider unchanged, skipping switch', { chatId, provider });
+        return { changed: false, cwd };
+      }
 
-    await this.destroyAgent(chatId, 'switching provider');
-    this.saveChatData(chatId, {
-      cwd,
-      provider,
-      sessionId: undefined,
-      modelOverride: undefined,
-      modeOverride: undefined,
-      thoughtLevelOverride: undefined,
-      implicitResumeAllowed: true,
-      sessionNotified: false,
-      lastActiveAt: this.now(),
+      const oldAgent = this.detachAgent(chatId);
+      this.bumpControlGeneration(chatId);
+      this.saveChatData(chatId, {
+        cwd,
+        provider,
+        sessionId: undefined,
+        modelOverride: undefined,
+        modeOverride: undefined,
+        thoughtLevelOverride: undefined,
+        implicitResumeAllowed: true,
+        sessionNotified: false,
+        lastActiveAt: this.now(),
+      });
+      await this.destroyDetachedAgent(chatId, oldAgent, 'switching provider', currentProvider);
+      logger.info('[ChatManager] Switched provider', {
+        chatId,
+        oldProvider: currentProvider,
+        newProvider: provider,
+        cwd,
+      });
+      return { changed: true, cwd };
     });
-    logger.info('[ChatManager] Switched provider', {
-      chatId,
-      oldProvider: currentProvider,
-      newProvider: provider,
-      cwd,
-    });
-    return { changed: true, cwd };
   }
 
   async reset(chatId: string): Promise<string> {
-    const previousData = this.getHydratedChatData(chatId);
-    await this.destroyAgent(chatId, 'reset');
-
-    const cwd = this.getChatCwd(chatId);
-    const provider = this.getChatProvider(chatId);
-    this.saveChatData(chatId, {
-      cwd,
-      provider,
-      sessionId: undefined,
-      modelOverride: previousData?.modelOverride,
-      modeOverride: previousData?.modeOverride,
-      thoughtLevelOverride: previousData?.thoughtLevelOverride,
-      implicitResumeAllowed: true,
-      sessionNotified: false,
-      lastActiveAt: this.now(),
+    return this.withChatMutationLock(chatId, async () => {
+      const previousData = this.getHydratedChatData(chatId);
+      const cwd = this.getChatCwd(chatId);
+      const provider = this.getChatProvider(chatId);
+      const oldAgent = this.detachAgent(chatId);
+      this.bumpControlGeneration(chatId);
+      this.saveChatData(chatId, {
+        cwd,
+        provider,
+        sessionId: undefined,
+        modelOverride: previousData?.modelOverride,
+        modeOverride: previousData?.modeOverride,
+        thoughtLevelOverride: previousData?.thoughtLevelOverride,
+        implicitResumeAllowed: true,
+        sessionNotified: false,
+        lastActiveAt: this.now(),
+      });
+      await this.destroyDetachedAgent(chatId, oldAgent, 'reset', provider);
+      logger.info('[ChatManager] Session reset', { chatId, cwd, provider });
+      return cwd;
     });
-    logger.info('[ChatManager] Session reset', { chatId, cwd, provider });
-    return cwd;
   }
 
   getSessionInfo(chatId: string): string {
@@ -949,38 +1161,75 @@ export class ChatManager {
     return sessions.find(item => item.sessionId === normalizedId) ?? null;
   }
 
-  async resumeSession(chatId: string, sessionId: string): Promise<string> {
-    const provider = this.getChatProvider(chatId);
-    if (!this.supportsSessionResume(chatId)) {
-      return `当前 provider (${provider}) 暂不支持 /resume。`;
-    }
+  async resumeSession(chatId: string, sessionId: string, options?: ResumeSessionOptions): Promise<string> {
+    return this.withChatMutationLock(chatId, async () => {
+      if (
+        options?.expectedControlGeneration !== undefined
+        && this.getControlGeneration(chatId) !== options.expectedControlGeneration
+      ) {
+        logger.info('[ChatManager] Skipping stale resumeSession before target lookup', {
+          chatId,
+          sessionId,
+          expectedControlGeneration: options.expectedControlGeneration,
+          currentControlGeneration: this.getControlGeneration(chatId),
+        });
+        return '会话已切换，本次恢复已取消。';
+      }
 
-    const target = await this.resolveResumeTargetBySessionId(chatId, sessionId);
-    if (!target) {
-      return `会话不存在: ${sessionId}\n使用 /resume 查看可用的 sessions`;
-    }
+      const provider = this.getChatProvider(chatId);
+      if (!this.supportsSessionResume(chatId)) {
+        return `当前 provider (${provider}) 暂不支持 /resume。`;
+      }
 
-    const previousData = this.getHydratedChatData(chatId);
-    await this.destroyAgent(chatId, 'resuming session');
-    this.saveChatData(chatId, {
-      cwd: target.cwd,
-      provider,
-      sessionId: target.sessionId,
-      modelOverride: previousData?.modelOverride,
-      modeOverride: previousData?.modeOverride,
-      thoughtLevelOverride: previousData?.thoughtLevelOverride,
-      implicitResumeAllowed: true,
-      sessionNotified: false,
-      lastActiveAt: this.now(),
+      const target = await this.resolveResumeTargetForCommit(chatId, sessionId, options?.expectedCwd);
+      if (
+        options?.expectedControlGeneration !== undefined
+        && this.getControlGeneration(chatId) !== options.expectedControlGeneration
+      ) {
+        logger.info('[ChatManager] Skipping stale resumeSession after target lookup', {
+          chatId,
+          sessionId,
+          expectedControlGeneration: options.expectedControlGeneration,
+          currentControlGeneration: this.getControlGeneration(chatId),
+        });
+        return '会话已切换，本次恢复已取消。';
+      }
+      if (!target) {
+        return `会话不存在: ${sessionId}\n使用 /resume 查看可用的 sessions`;
+      }
+
+      const droppedCount = (await options?.beforeCommit?.()) ?? 0;
+      const previousData = this.getHydratedChatData(chatId);
+      const oldAgent = this.detachAgent(chatId);
+      this.bumpControlGeneration(chatId);
+
+      if (target.cwd !== this.getStoredCwd(chatId)) {
+        this.bindingStore.set(chatId, target.cwd);
+      }
+
+      this.saveChatData(chatId, {
+        cwd: target.cwd,
+        provider,
+        sessionId: target.sessionId,
+        modelOverride: previousData?.modelOverride,
+        modeOverride: previousData?.modeOverride,
+        thoughtLevelOverride: previousData?.thoughtLevelOverride,
+        implicitResumeAllowed: true,
+        sessionNotified: false,
+        lastActiveAt: this.now(),
+      });
+      await this.destroyDetachedAgent(chatId, oldAgent, 'resuming session', provider);
+
+      logger.info('[ChatManager] Resumed session', {
+        chatId,
+        cwd: target.cwd,
+        provider,
+        sessionId: target.sessionId,
+        droppedCount,
+      });
+      const droppedLine = droppedCount > 0 ? `\n已清空 ${droppedCount} 条排队消息。` : '';
+      return `已切换到 session: ${target.sessionId}\n工作目录: ${target.cwd}${droppedLine}`;
     });
-
-    logger.info('[ChatManager] Resumed session', {
-      chatId,
-      cwd: target.cwd,
-      provider,
-      sessionId: target.sessionId,
-    });
-    return `已切换到 session: ${target.sessionId}\n工作目录: ${target.cwd}`;
   }
 
   getDebugInfo(): string {
@@ -1047,14 +1296,27 @@ export class ChatManager {
     for (const chatId of this.idleTimers.keys()) {
       this.cancelIdleTimer(chatId);
     }
-    for (const agent of this.agents.values()) {
+    const activeAgents = Array.from(this.agents.values());
+    this.agents.clear();
+    for (const agent of activeAgents) {
       await agent.destroy();
     }
-    this.agents.clear();
+    const leftoverAgents = Array.from(this.failedDestroyAgents);
+    for (const agent of leftoverAgents) {
+      try {
+        await agent.destroy();
+        this.failedDestroyAgents.delete(agent);
+      } catch (error: any) {
+        logger.error('[ChatManager] Retry destroy failed during stop', {
+          agentId: agent.getAgentId(),
+          error: error?.message ?? String(error),
+        });
+      }
+    }
     logger.info('[ChatManager] Stopped');
   }
 
-  private getOrCreateAgent(chatId: string): ChatAgent {
+  private getOrCreateAgent(chatId: string, agentControlGen = this.getControlGeneration(chatId)): ChatAgent {
     let agent = this.agents.get(chatId);
     const provider = this.getChatProvider(chatId);
     if (agent?.isAlive()) {
@@ -1074,8 +1336,8 @@ export class ChatManager {
         agentId: agent.getAgentId(),
         sessionId: agent.getSessionId(),
       });
-      agent.destroy().catch(() => {});
-      this.agents.delete(chatId);
+      const deadAgent = this.detachAgent(chatId);
+      void this.destroyDetachedAgent(chatId, deadAgent, 'cleaning up dead agent', provider);
     }
 
     const data = this.getHydratedChatData(chatId);
@@ -1105,13 +1367,41 @@ export class ChatManager {
     this.agents.set(chatId, agent);
 
     const expectedSessionId = resumeSessionId ?? agent.getSessionId();
+    const isStillCurrent = (): boolean => (
+      this.agents.get(chatId) === agent && this.getControlGeneration(chatId) === agentControlGen
+    );
 
-    agent.onResponse((text) => {
+    agent.onResponse(async (text) => {
+      if (!isStillCurrent()) {
+        logger.debug('[ChatManager] Ignoring stale agent response', {
+          chatId,
+          agentId: agent.getAgentId(),
+        });
+        return;
+      }
+
+      const activity = this.activeActivities.get(chatId);
+      if (activity?.agent === agent && activity.controlGeneration === agentControlGen) {
+        activity.onActivity?.({
+          phase: 'sending_response',
+          reason: 'sending response to feishu',
+          threadId: agent.getSessionId() ?? null,
+        });
+      }
+
       const currentData = this.chats.get(chatId);
 
       if (currentData && !currentData.sessionNotified) {
         const actualSessionId = agent.getSessionId();
         const sessionChanged = actualSessionId !== expectedSessionId;
+
+        this.saveChatData(chatId, {
+          ...currentData,
+          sessionNotified: true,
+          sessionId: actualSessionId,
+          implicitResumeAllowed: true,
+          lastActiveAt: this.now(),
+        });
 
         if (sessionChanged || !resumeSessionId) {
           let message = '';
@@ -1122,17 +1412,24 @@ export class ChatManager {
           }
 
           if (message) {
-            messageService.sendTextMessage(chatId, message).catch(() => {});
+            try {
+              await this.runWithDeliveryTimeout(
+                () => messageService.sendTextMessage(chatId, message),
+                'sendSessionNotice',
+              );
+            } catch (error) {
+              logger.warn('[ChatManager] Failed to send session notice', { chatId, error });
+            }
           }
         }
+      }
 
-        this.saveChatData(chatId, {
-          ...currentData,
-          sessionNotified: true,
-          sessionId: actualSessionId,
-          implicitResumeAllowed: true,
-          lastActiveAt: this.now(),
+      if (!isStillCurrent()) {
+        logger.debug('[ChatManager] Aborting response delivery because session switched', {
+          chatId,
+          agentId: agent.getAgentId(),
         });
+        return;
       }
 
       logger.info('[ChatManager] Agent response received', {
@@ -1142,20 +1439,34 @@ export class ChatManager {
         textLength: text.length,
         responseText: text,
       });
-      this.sendResponse(chatId, text);
+      await this.sendResponse(chatId, text, isStillCurrent);
     });
 
     agent.onError((error) => {
+      if (!isStillCurrent()) {
+        logger.debug('[ChatManager] Ignoring stale agent error', {
+          chatId,
+          agentId: agent.getAgentId(),
+        });
+        return;
+      }
+
       logger.error('[ChatManager] Agent error', { chatId, provider, error: error.message });
       if (error instanceof AgyInvalidModelError) {
         this.clearModelOverride(chatId, error.modelId);
-        messageService.sendTextMessage(
-          chatId,
-          `错误: ${error.message}\n已自动清除该失效模型预设，下次发送消息将恢复默认模型。`,
+        void this.runWithDeliveryTimeout(
+          () => messageService.sendTextMessage(
+            chatId,
+            `错误: ${error.message}\n已自动清除该失效模型预设，下次发送消息将恢复默认模型。`,
+          ),
+          'sendAgyInvalidModelErrorNotice',
         ).catch(() => {});
         return;
       }
-      messageService.sendTextMessage(chatId, `错误: ${error.message}`).catch(() => {});
+      void this.runWithDeliveryTimeout(
+        () => messageService.sendTextMessage(chatId, `错误: ${error.message}`),
+        'sendAgentErrorNotice',
+      ).catch(() => {});
     });
 
     this.saveChatData(chatId, {
@@ -1307,8 +1618,8 @@ export class ChatManager {
     }
   }
 
-  private async getSessionListForChat(chatId: string): Promise<SessionTarget[]> {
-    const cwd = this.getChatCwd(chatId);
+  private async getSessionListForChat(chatId: string, cwdOverride?: string): Promise<SessionTarget[]> {
+    const cwd = cwdOverride ?? this.getChatCwd(chatId);
     switch (this.getChatProvider(chatId)) {
       case 'codex':
         return getCodexSessionList(cwd, this.defaultCwd);
@@ -1326,59 +1637,256 @@ export class ChatManager {
     }
   }
 
+  private async resolveResumeTargetForCommit(
+    chatId: string,
+    sessionId: string,
+    expectedCwd?: string,
+  ): Promise<SessionTarget | null> {
+    const normalizedId = sessionId.trim();
+    if (!normalizedId) {
+      return null;
+    }
+
+    if (expectedCwd) {
+      const targetSessions = await this.getSessionListForChat(chatId, expectedCwd);
+      const matchedInExpectedCwd = targetSessions.find(item => item.sessionId === normalizedId);
+      if (matchedInExpectedCwd) {
+        return matchedInExpectedCwd;
+      }
+    }
+
+    const currentCwd = this.getChatCwd(chatId);
+    if (expectedCwd && expectedCwd === currentCwd) {
+      return null;
+    }
+
+    const currentSessions = await this.getSessionListForChat(chatId);
+    return currentSessions.find(item => item.sessionId === normalizedId) ?? null;
+  }
+
   private formatSessionLine(index: number, session: SessionSummary, currentSession?: string): string {
     const marker = session.sessionId === currentSession ? ' 当前' : '';
     const age = formatDuration((this.now() - session.mtimeMs) / 1000);
     return `**${index}.** \`${session.sessionId.slice(0, 8)}...\`${marker}  ${age}前`;
   }
 
-  private sendResponse(chatId: string, text: string): void {
-    const maxLen = 4000;
-    if (text.length <= maxLen) {
-      messageService.sendCardMessage(chatId, text).then(() => {
-        logger.debug('[ChatManager] Response sent', { chatId, textLength: text.length });
-      }).catch(err => {
-        logger.error('[ChatManager] Failed to send response', { chatId, error: err.message });
-      });
+  private async sendResponse(chatId: string, text: string, isStillCurrent: () => boolean): Promise<void> {
+    if (!isStillCurrent()) {
       return;
     }
 
-    this.sendLongMessage(chatId, text, maxLen).catch(err => {
-      logger.error('[ChatManager] Failed to send long response', { chatId, error: err.message });
-    });
+    const content = text.trim() ? text : EMPTY_RESPONSE_FALLBACK;
+    const maxLen = 4000;
+    if (content.length <= maxLen) {
+      try {
+        await this.sendWithTimeoutAndRetry(
+          () => messageService.sendCardMessage(chatId, content),
+          isStillCurrent,
+          'sendCardMessage',
+        );
+        logger.debug('[ChatManager] Response sent', { chatId, textLength: content.length });
+        return;
+      } catch (error) {
+        logger.error('[ChatManager] Failed to send response card, falling back to text', { chatId, error });
+        if (!isStillCurrent()) {
+          return;
+        }
+      }
+    }
+
+    await this.sendLongMessage(chatId, content, maxLen, isStillCurrent);
   }
 
-  private async sendLongMessage(chatId: string, text: string, maxLen: number): Promise<void> {
-    for (let i = 0; i < text.length; i += maxLen) {
-      const chunk = text.slice(i, i + maxLen);
+  private async sendLongMessage(
+    chatId: string,
+    text: string,
+    maxLen: number,
+    isStillCurrent: () => boolean,
+  ): Promise<void> {
+    const chunks = splitTextIntoChunks(text, maxLen);
+    let failed = false;
+
+    for (let index = 0; index < chunks.length; index += 1) {
+      if (!isStillCurrent()) {
+        return;
+      }
+
+      if (index > 0 && this.chunkDelayMs > 0) {
+        await this.delay(this.chunkDelayMs);
+        if (!isStillCurrent()) {
+          return;
+        }
+      }
+
+      const chunk = chunks[index];
       try {
-        await messageService.sendTextMessage(chatId, chunk);
+        await this.sendWithTimeoutAndRetry(
+          () => messageService.sendTextMessage(chatId, chunk),
+          isStillCurrent,
+          'sendTextMessage',
+        );
       } catch (err: any) {
-        logger.error('[ChatManager] Failed to send chunk', { chatId, error: err.message });
+        failed = true;
+        logger.error('[ChatManager] Failed to send chunk', {
+          chatId,
+          chunkIndex: index,
+          totalChunks: chunks.length,
+          error: err?.message ?? String(err),
+        });
+      }
+    }
+
+    if (failed && isStillCurrent()) {
+      try {
+        await this.runWithDeliveryTimeout(
+          () => messageService.sendTextMessage(chatId, '回复发送失败，请稍后重试。'),
+          'sendDeliveryFailureNotice',
+        );
+      } catch (error) {
+        logger.warn('[ChatManager] Failed to send delivery failure notice', { chatId, error });
       }
     }
   }
 
-  private async destroyAgent(chatId: string, reason: string): Promise<void> {
+  private async sendWithTimeoutAndRetry(
+    action: () => Promise<void>,
+    isStillCurrent: () => boolean,
+    label: string,
+  ): Promise<void> {
+    let attempt = 0;
+    while (true) {
+      if (!isStillCurrent()) {
+        return;
+      }
+
+      try {
+        await this.runWithDeliveryTimeout(action, label);
+        return;
+      } catch (error) {
+        if (!isFeishuRateLimitError(error) || attempt >= this.maxRateLimitRetries || !isStillCurrent()) {
+          throw error;
+        }
+
+        const backoffMs = this.rateLimitRetryBaseDelayMs * (attempt + 1);
+        attempt += 1;
+        logger.warn('[ChatManager] Feishu rate limited, retrying send', {
+          label,
+          attempt,
+          backoffMs,
+        });
+        if (backoffMs > 0) {
+          await this.delay(backoffMs);
+        }
+      }
+    }
+  }
+
+  private async runWithDeliveryTimeout<T>(action: () => Promise<T>, label: string): Promise<T> {
+    const timeoutMs = this.deliveryTimeoutMs;
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+      return action();
+    }
+
+    let timer: TimeoutHandle | null = null;
+    const timeoutPromise = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        reject(new Error(`${label} timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+    });
+
+    try {
+      return await Promise.race([action(), timeoutPromise]);
+    } finally {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    }
+  }
+
+  private delay(ms: number): Promise<void> {
+    return new Promise((resolve) => {
+      setTimeout(() => resolve(), ms);
+    });
+  }
+
+  private bumpControlGeneration(chatId: string): number {
+    const next = this.getControlGeneration(chatId) + 1;
+    this.controlGenerations.set(chatId, next);
+    return next;
+  }
+
+  private assertSettingContextCurrent(
+    chatId: string,
+    expectedGeneration: number,
+    expectedProvider: AgentProvider,
+    expectedAgent: ChatAgent | undefined,
+  ): void {
+    if (
+      this.getControlGeneration(chatId) !== expectedGeneration
+      || this.getChatProvider(chatId) !== expectedProvider
+      || (expectedAgent && this.agents.get(chatId) !== expectedAgent)
+    ) {
+      throw new Error('会话已切换，本次设置已取消。');
+    }
+  }
+
+  private withChatMutationLock<T>(chatId: string, fn: () => Promise<T>): Promise<T> {
+    const previous = this.chatMutationQueues.get(chatId) ?? Promise.resolve();
+    const run = previous.then(fn, fn);
+    const tail = run.then(() => undefined, () => undefined);
+    this.chatMutationQueues.set(chatId, tail);
+    void tail.finally(() => {
+      if (this.chatMutationQueues.get(chatId) === tail) {
+        this.chatMutationQueues.delete(chatId);
+      }
+    });
+    return run;
+  }
+
+  private detachAgent(chatId: string): ChatAgent | undefined {
     this.cancelIdleTimer(chatId);
     const agent = this.agents.get(chatId);
+    if (agent) {
+      this.agents.delete(chatId);
+    }
+    return agent;
+  }
+
+  private async destroyDetachedAgent(
+    chatId: string,
+    agent: ChatAgent | undefined,
+    reason: string,
+    provider: AgentProvider,
+  ): Promise<void> {
     if (!agent) {
       return;
     }
 
     try {
       await agent.destroy();
+      this.failedDestroyAgents.delete(agent);
     } catch (error: any) {
+      this.failedDestroyAgents.add(agent);
       logger.error(`[ChatManager] Error destroying agent while ${reason}`, {
         chatId,
-        provider: this.getChatProvider(chatId),
-        error: error.message,
+        provider,
+        agentId: agent.getAgentId(),
+        error: error?.message ?? String(error),
       });
     }
-    this.agents.delete(chatId);
   }
 
-  private async applySessionDecision(chatId: string, text: string): Promise<SessionDecision> {
+  private async applySessionDecision(
+    chatId: string,
+    text: string,
+    evaluateSessionIntent = true,
+    expectedControlGen?: number,
+  ): Promise<SessionDecision | null> {
+    if (expectedControlGen !== undefined && this.getControlGeneration(chatId) !== expectedControlGen) {
+      return null;
+    }
+
     const currentData = this.getHydratedChatData(chatId);
     const currentAgent = this.agents.get(chatId);
     const hasKnownSession = !!currentAgent?.isAlive()
@@ -1390,12 +1898,16 @@ export class ChatManager {
       previousAtMs,
       currentAtMs: this.now(),
       text,
+      evaluateSessionIntent,
       workdayCutoffHour: this.sessionDayCutoffHour,
       allowImplicitContinue: currentData?.implicitResumeAllowed !== false,
     });
 
     if (decision.mode === 'new') {
-      await this.prepareNewSession(chatId, currentData);
+      await this.prepareNewSession(chatId, currentData, expectedControlGen);
+      if (expectedControlGen !== undefined && this.getControlGeneration(chatId) !== expectedControlGen) {
+        return null;
+      }
     } else if (decision.reason === 'explicit_continue' && currentData?.implicitResumeAllowed === false) {
       this.saveChatData(chatId, {
         ...currentData,
@@ -1403,16 +1915,27 @@ export class ChatManager {
       });
     }
 
+    if (expectedControlGen !== undefined && this.getControlGeneration(chatId) !== expectedControlGen) {
+      return null;
+    }
+
     await this.notifySessionDecision(chatId, decision);
     return decision;
   }
 
-  private async prepareNewSession(chatId: string, currentData: ChatData | undefined): Promise<void> {
-    await this.destroyAgent(chatId, 'starting new session by session decision');
+  private async prepareNewSession(
+    chatId: string,
+    currentData: ChatData | undefined,
+    expectedControlGen?: number,
+  ): Promise<void> {
+    if (expectedControlGen !== undefined && this.getControlGeneration(chatId) !== expectedControlGen) {
+      return;
+    }
 
     const latestData = this.chats.get(chatId) ?? currentData;
     const cwd = latestData?.cwd ?? this.getStoredCwd(chatId) ?? this.defaultCwd;
     const provider = latestData?.provider ?? this.defaultProvider;
+    const oldAgent = this.detachAgent(chatId);
 
     this.saveChatData(chatId, {
       ...latestData,
@@ -1424,6 +1947,8 @@ export class ChatManager {
       idleReclaimedAt: undefined,
       lastActiveAt: latestData?.lastActiveAt,
     });
+
+    await this.destroyDetachedAgent(chatId, oldAgent, 'starting new session by session decision', provider);
   }
 
   private async notifySessionDecision(chatId: string, decision: SessionDecision): Promise<void> {
@@ -1433,12 +1958,15 @@ export class ChatManager {
     }
 
     try {
-      await this.sessionDecisionNotifier(chatId, text);
+      await this.runWithDeliveryTimeout(
+        () => this.sessionDecisionNotifier(chatId, text),
+        'notifySessionDecision',
+      );
     } catch (error: any) {
       logger.warn('[ChatManager] Failed to notify session decision', {
         chatId,
         decision,
-        error: error.message,
+        error: error?.message ?? String(error),
       });
     }
   }
@@ -1460,6 +1988,10 @@ export class ChatManager {
   }
 
   private scheduleIdleReclaim(chatId: string, agent: ChatAgent): void {
+    if (this.agents.get(chatId) !== agent) {
+      return;
+    }
+
     this.cancelIdleTimer(chatId);
 
     if (
@@ -1490,12 +2022,11 @@ export class ChatManager {
   }
 
   private async reclaimIdleAgent(chatId: string, expectedAgent: ChatAgent): Promise<void> {
-    this.idleTimers.delete(chatId);
-
     const agent = this.agents.get(chatId);
     if (!agent || agent !== expectedAgent) {
       return;
     }
+    this.idleTimers.delete(chatId);
 
     if (!agent.isAlive() || agent.isRunning?.()) {
       this.scheduleIdleReclaim(chatId, agent);
@@ -1503,32 +2034,16 @@ export class ChatManager {
     }
 
     const currentData = this.chats.get(chatId);
+    const provider = currentData?.provider ?? this.getChatProvider(chatId);
     const sessionId = agent.getSessionId() ?? currentData?.sessionId;
 
     logger.info('[ChatManager] Reclaiming idle agent', {
       chatId,
-      provider: currentData?.provider ?? this.getChatProvider(chatId),
+      provider,
       agentId: agent.getAgentId(),
       sessionId,
       idleTtlMs: this.agentIdleTtlMs,
     });
-
-    try {
-      await agent.destroy();
-    } catch (error: any) {
-      logger.error('[ChatManager] Error destroying idle agent', {
-        chatId,
-        provider: currentData?.provider ?? this.getChatProvider(chatId),
-        agentId: agent.getAgentId(),
-        error: error.message,
-      });
-      this.scheduleIdleReclaim(chatId, agent);
-      return;
-    }
-
-    if (this.agents.get(chatId) !== agent) {
-      return;
-    }
 
     this.agents.delete(chatId);
     if (currentData) {
@@ -1540,6 +2055,8 @@ export class ChatManager {
         idleReclaimedAt: this.now(),
       });
     }
+
+    await this.destroyDetachedAgent(chatId, agent, 'reclaiming idle agent', provider);
   }
 }
 

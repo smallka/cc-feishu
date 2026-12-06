@@ -1,20 +1,22 @@
-﻿import { randomUUID } from 'crypto';
+import { randomUUID } from 'crypto';
 import { ChildProcess } from 'child_process';
 import * as readline from 'readline';
 import logger from '../utils/logger';
 import type { CLIMessage, CLIAssistantMessage, CLIControlRequestMessage, CLIControlResponseMessage } from './types';
 
-export type OnResponseCallback = (text: string) => void;
+export type OnResponseCallback = (text: string) => void | Promise<void>;
 export type OnPartialTextCallback = (accumulatedText: string) => void;
 
 interface PendingTurn {
   resolve: () => void;
   reject: (error: Error) => void;
+  finishing?: boolean;
 }
 
 export class CLIBridge {
   private process: ChildProcess | null = null;
   private rl: readline.Interface | null = null;
+  private initTimer: ReturnType<typeof setTimeout> | null = null;
   private initRequestId: string | null = null;
   private collectedText: string[] = [];
   private onResponse: OnResponseCallback | null = null;
@@ -85,12 +87,17 @@ export class CLIBridge {
       });
     }
 
-    setTimeout(() => {
+    this.initTimer = setTimeout(() => {
+      this.initTimer = null;
       this.sendInitialize();
     }, 1000);
   }
 
   detachProcess(): void {
+    if (this.initTimer) {
+      clearTimeout(this.initTimer);
+      this.initTimer = null;
+    }
     this.rejectPendingTurn('CLI process detached');
     if (this.rl) {
       this.rl.close();
@@ -214,7 +221,7 @@ export class CLIBridge {
         break;
 
       case 'result':
-        this.handleResult();
+        void this.handleResult();
         break;
 
       case 'control_request':
@@ -243,7 +250,17 @@ export class CLIBridge {
     }
   }
 
-  private handleResult(): void {
+  private async handleResult(): Promise<void> {
+    const pendingTurn = this.pendingTurn;
+    if (pendingTurn?.finishing) {
+      return;
+    }
+    if (pendingTurn) {
+      pendingTurn.finishing = true;
+    }
+
+    const onComplete = this.onComplete;
+    this.onComplete = null;
     const text = this.collectedText.join('\n').trim();
     this.collectedText = [];
 
@@ -255,22 +272,26 @@ export class CLIBridge {
     });
 
     if (text && this.onResponse) {
-      this.onResponse(text);
+      try {
+        await Promise.resolve(this.onResponse(text));
+      } catch (error) {
+        logger.error('[CLIBridge] onResponse callback failed', { error });
+      }
     }
 
-    const onComplete = this.onComplete;
-    this.onComplete = null;
-
-    if (onComplete) {
-      onComplete().catch(error => {
-        logger.error('[CLIBridge] onComplete callback failed', { error });
-      }).finally(() => {
-        this.resolvePendingTurn();
-      });
+    if (pendingTurn && this.pendingTurn !== pendingTurn) {
       return;
     }
 
-    this.resolvePendingTurn();
+    try {
+      await onComplete?.();
+    } catch (error) {
+      logger.error('[CLIBridge] onComplete callback failed', { error });
+    } finally {
+      if (this.pendingTurn === pendingTurn) {
+        this.resolvePendingTurn();
+      }
+    }
   }
 
   private handleControlRequest(msg: CLIControlRequestMessage): void {

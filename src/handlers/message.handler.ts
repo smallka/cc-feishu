@@ -34,6 +34,7 @@ const processedMessages = new Set<string>();
 const MAX_CACHE_SIZE = 500;
 let acceptingMessages = true;
 const MESSAGE_IDLE_TIMEOUT_MS = 300000;
+const autoBindInFlight = new Map<string, Promise<{ bound: boolean; notified: boolean }>>();
 
 interface MessageProcessingOptions {
   onActivity?: (event?: ActivityEvent) => void;
@@ -102,10 +103,47 @@ function buildAutoBindMessage(
   return lines.join('\n');
 }
 
-async function autoBindGroupDirectory(chatId: string): Promise<{ bound: boolean; notified: boolean }> {
+async function trySendAutoBindNotice(chatId: string, text: string): Promise<void> {
+  try {
+    await messageService.sendTextMessage(chatId, text);
+  } catch (error) {
+    logger.warn('Failed to send auto-bind notice', { chatId, error });
+  }
+}
+
+function autoBindGroupDirectory(chatId: string): Promise<{ bound: boolean; notified: boolean }> {
+  const existing = autoBindInFlight.get(chatId);
+  if (existing) {
+    return existing;
+  }
+
+  const pending = performAutoBindGroupDirectory(chatId).finally(() => {
+    if (autoBindInFlight.get(chatId) === pending) {
+      autoBindInFlight.delete(chatId);
+    }
+  });
+  autoBindInFlight.set(chatId, pending);
+  return pending;
+}
+
+async function performAutoBindGroupDirectory(chatId: string): Promise<{ bound: boolean; notified: boolean }> {
+  const initialBinding = chatBindingStore.get(chatId);
+  if (initialBinding) {
+    return { bound: isDirectoryAvailable(initialBinding.cwd), notified: true };
+  }
+
   const chatName = await chatService.getChatName(chatId);
+  const bindingAfterFetch = chatBindingStore.get(chatId);
+  if (bindingAfterFetch) {
+    logger.info('Skipping auto-bind because manual binding was created while fetching chat name', {
+      chatId,
+      cwd: bindingAfterFetch.cwd,
+    });
+    return { bound: isDirectoryAvailable(bindingAfterFetch.cwd), notified: true };
+  }
+
   if (!chatName) {
-    await messageService.sendTextMessage(
+    await trySendAutoBindNotice(
       chatId,
       '当前群尚未绑定工作目录，且读取群名失败，请使用 /cd <路径> 绑定。',
     );
@@ -114,7 +152,7 @@ async function autoBindGroupDirectory(chatId: string): Promise<{ bound: boolean;
 
   const derived = deriveChatDirectoryName(chatName);
   if (!derived.autoBindable || !derived.directoryName) {
-    await messageService.sendTextMessage(
+    await trySendAutoBindNotice(
       chatId,
       [
         '当前群尚未绑定工作目录。',
@@ -129,7 +167,7 @@ async function autoBindGroupDirectory(chatId: string): Promise<{ bound: boolean;
   const targetExists = existsSync(target);
 
   if (targetExists && !isDirectoryAvailable(target)) {
-    await messageService.sendTextMessage(
+    await trySendAutoBindNotice(
       chatId,
       `群名对应路径已存在但不是目录: ${target}\n请使用 /cd <路径> 手动绑定。`,
     );
@@ -140,18 +178,26 @@ async function autoBindGroupDirectory(chatId: string): Promise<{ bound: boolean;
     try {
       mkdirSync(target, { recursive: true });
     } catch (error: any) {
-      await messageService.sendTextMessage(chatId, `自动创建目录失败: ${target}\n${error.message}`);
+      await trySendAutoBindNotice(chatId, `自动创建目录失败: ${target}\n${error.message}`);
       return { bound: false, notified: true };
     }
 
     if (!isDirectoryAvailable(target)) {
-      await messageService.sendTextMessage(chatId, `自动创建目录失败: ${target}`);
+      await trySendAutoBindNotice(chatId, `自动创建目录失败: ${target}`);
       return { bound: false, notified: true };
     }
   }
 
-  await chatManager.switchCwd(chatId, target);
-  await messageService.sendTextMessage(
+  const commitResult = await chatManager.bindCwdIfUnbound(chatId, target);
+  if (!commitResult.committed) {
+    logger.info('Skipping auto-bind notice because manual binding won the commit lock', {
+      chatId,
+      cwd: commitResult.cwd,
+    });
+    return { bound: isDirectoryAvailable(commitResult.cwd), notified: true };
+  }
+
+  await trySendAutoBindNotice(
     chatId,
     buildAutoBindMessage(chatName, target, derived.directoryName, {
       created: !targetExists,
@@ -192,7 +238,11 @@ async function prepareMessageTask(data: MessageEvent): Promise<void> {
 
   let binding = chatBindingStore.get(chatId);
   let bindingValid = !binding || isDirectoryAvailable(binding.cwd);
-  const hasActiveMenuSelection = isMenuSelectionInput(parsedTask.text) && menuContext.get(chatId) !== null;
+  const hasActiveMenuSelection = (
+    parsedTask.messageType === 'text'
+    && isMenuSelectionInput(parsedTask.text)
+    && menuContext.hasPending(chatId)
+  );
 
   let access = resolveChatAccess({
     text: parsedTask.text,
@@ -252,11 +302,23 @@ async function prepareMessageTask(data: MessageEvent): Promise<void> {
     }
   }
 
+  const controlGeneration = chatManager.getControlGeneration(chatId);
   const task = await materializeQueuedTask(parsedTask);
   if (!task) {
     return;
   }
 
+  if (chatManager.getControlGeneration(chatId) !== controlGeneration) {
+    logger.info('Dropping materialized message because session switched during intake', {
+      messageId: message.message_id,
+      chatId,
+      expectedControlGen: controlGeneration,
+      currentControlGen: chatManager.getControlGeneration(chatId),
+    });
+    return;
+  }
+
+  task.controlGeneration = controlGeneration;
   workloadQueue.enqueue(task);
 }
 
@@ -284,12 +346,32 @@ async function handleImmediateStop(chatId: string): Promise<void> {
   }
 }
 
+function runSessionSwitch<T>(
+  chatId: string,
+  fn: (prepareSwitch: () => Promise<number>) => Promise<T>,
+): Promise<T> {
+  return workloadQueue.runWithChatPaused(chatId, () => fn(async () => {
+    const droppedCount = workloadQueue.clear(chatId);
+    await chatManager.interrupt(chatId).catch(() => 'error');
+    if (droppedCount > 0) {
+      logger.info('Cleared queued messages before session switch', { chatId, droppedCount });
+    }
+    return droppedCount;
+  }));
+}
+
 async function handleImmediateReset(chatId: string): Promise<void> {
   menuContext.clear(chatId);
-  const droppedCount = workloadQueue.clear(chatId);
-  await chatManager.interrupt(chatId).catch(() => 'error');
-  const invalidBinding = getInvalidStoredBinding(chatId);
-  const cwd = await chatManager.reset(chatId);
+  const { droppedCount, invalidBinding, cwd } = await runSessionSwitch(chatId, async (prepareSwitch) => {
+    const cleared = await prepareSwitch();
+    const invalid = getInvalidStoredBinding(chatId);
+    const nextCwd = await chatManager.reset(chatId);
+    return {
+      droppedCount: cleared,
+      invalidBinding: invalid,
+      cwd: nextCwd,
+    };
+  });
   if (invalidBinding) {
     await messageService.sendTextMessage(chatId, getResetInvalidBindingText(invalidBinding.cwd, droppedCount));
     return;
@@ -312,7 +394,11 @@ async function handleImmediateStatus(task: ParsedMessageTask): Promise<void> {
 async function handleControlMessage(task: ParsedMessageTask): Promise<boolean> {
   const { text } = task;
   const chatId = task.data.message.chat_id;
-  const hasActiveMenuSelection = isMenuSelectionInput(text) && menuContext.get(chatId) !== null;
+  const hasActiveMenuSelection = (
+    task.messageType === 'text'
+    && isMenuSelectionInput(text)
+    && menuContext.hasPending(chatId)
+  );
 
   if (text === '/stop') {
     await handleImmediateStop(chatId);
@@ -343,6 +429,7 @@ async function handleControlMessage(task: ParsedMessageTask): Promise<boolean> {
     message: task.data.message,
   }, {
     getActiveTaskStatus: chatId => workloadQueue.getActiveTaskStatus(chatId),
+    runSessionSwitch,
   });
 
   return handled.kind === 'command';
@@ -379,6 +466,7 @@ async function handleQueuedWorkload(
 
   const result = await handleMessageCommand({ ...task, message }, {
     getActiveTaskStatus: chatId => workloadQueue.getActiveTaskStatus(chatId),
+    runSessionSwitch,
     onActivity: options?.onActivity,
   });
 

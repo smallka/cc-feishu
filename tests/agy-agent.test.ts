@@ -45,8 +45,12 @@ async function main(): Promise<void> {
     const responses: string[] = [];
     let destroyCalled = false;
 
-    agent.onError((err) => errors.push(err));
-    agent.onResponse((text) => responses.push(text));
+    agent.onError((err) => {
+      errors.push(err);
+    });
+    agent.onResponse((text) => {
+      responses.push(text);
+    });
 
     let callCount = 0;
     (agent as any).session = {
@@ -84,6 +88,31 @@ async function main(): Promise<void> {
     await agent.sendMessage('run tool');
     assert.equal(responses.length, 1);
     assert.match(responses[0], /仅执行了工具调用/);
+    assert.equal(agent.isAlive(), true);
+
+    // Async onResponse callback is awaited and callback errors do not destroy healthy AGY session
+    let deliveryFinished = false;
+    let resolveDelivery: () => void = () => {};
+    agent.onResponse(async (text) => {
+      responses.push(text);
+      await new Promise<void>((resolve) => {
+        resolveDelivery = resolve;
+      });
+      deliveryFinished = true;
+    });
+
+    const pendingSend = agent.sendMessage('await delivery');
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(deliveryFinished, false, 'sendMessage should wait for async onResponse');
+    resolveDelivery();
+    await pendingSend;
+    assert.equal(deliveryFinished, true);
+
+    agent.onResponse(async () => {
+      throw new Error('synthetic feishu delivery failure');
+    });
+    await agent.sendMessage('delivery throws');
+    assert.equal(destroyCalled, false, 'onResponse rejection must not destroy healthy AGY agent');
     assert.equal(agent.isAlive(), true);
   }
 

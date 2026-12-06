@@ -125,26 +125,12 @@ export class AgyAgent implements ChatAgent {
       imageCount: options?.imagePaths?.length ?? 0,
     });
 
+    let result: AgySendMessageResult;
     try {
-      const result = await this.session.sendMessage(text, {
+      result = await this.session.sendMessage(text, {
         onActivity: options?.onActivity,
         imagePaths: options?.imagePaths,
       });
-      this.initialized = true;
-      const responseText = formatAgyTurnResponse(result);
-      logger.info('[AgyAgent] Received response', {
-        chatId: this.chatId,
-        agentId: this.agentId,
-        sessionId: result.sessionId,
-        stopReason: result.stopReason,
-        hadToolCalls: result.hadToolCalls,
-        textLength: responseText.length,
-        responseText,
-      });
-      this.onResponseCallback?.(responseText);
-      if (options?.onComplete) {
-        await options.onComplete();
-      }
     } catch (error) {
       if (error instanceof AgyTurnAbortedError) {
         logger.info('[AgyAgent] Turn aborted', {
@@ -184,6 +170,40 @@ export class AgyAgent implements ChatAgent {
 
       await this.destroy(error as Error);
       throw error;
+    }
+
+    this.initialized = true;
+    const responseText = formatAgyTurnResponse(result);
+    logger.info('[AgyAgent] Received response', {
+      chatId: this.chatId,
+      agentId: this.agentId,
+      sessionId: result.sessionId,
+      stopReason: result.stopReason,
+      hadToolCalls: result.hadToolCalls,
+      textLength: responseText.length,
+      responseText,
+    });
+    if (this.onResponseCallback) {
+      try {
+        await this.onResponseCallback(responseText);
+      } catch (callbackError) {
+        logger.error('[AgyAgent] Error in onResponse callback', {
+          chatId: this.chatId,
+          agentId: this.agentId,
+          error: callbackError,
+        });
+      }
+    }
+    if (options?.onComplete) {
+      try {
+        await options.onComplete();
+      } catch (completeError) {
+        logger.error('[AgyAgent] Error in onComplete callback', {
+          chatId: this.chatId,
+          agentId: this.agentId,
+          error: completeError,
+        });
+      }
     }
   }
 

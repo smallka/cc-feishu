@@ -91,6 +91,39 @@ async function main(): Promise<void> {
     await agent.destroy();
 
     assert.equal(session.destroyCalls, 1);
+
+    // Empty Codex response falls back to non-empty notice, awaits async onResponse,
+    // and callback rejection must not destroy a healthy Codex session.
+    const deliveryAgent = new CodexAgent('oc_delivery', 'C:\\work\\repo-alpha');
+    const deliverySession = FakeCodexMinimalSession.instances[1];
+    const received: string[] = [];
+    let releaseDelivery: () => void = () => {};
+    let deliveryCompleted = false;
+
+    deliveryAgent.onResponse(async (text) => {
+      received.push(text);
+      await new Promise<void>((resolve) => {
+        releaseDelivery = resolve;
+      });
+      deliveryCompleted = true;
+    });
+
+    const sendPromise = deliveryAgent.sendMessage('empty response');
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(deliveryCompleted, false, 'CodexAgent.sendMessage should await async onResponse');
+    releaseDelivery();
+    await sendPromise;
+    assert.equal(deliveryCompleted, true);
+    assert.deepEqual(received, ['已完成处理，但模型未返回文本内容。']);
+    assert.equal(deliverySession.destroyCalls, 0);
+    assert.equal(deliveryAgent.isAlive(), true);
+
+    deliveryAgent.onResponse(async () => {
+      throw new Error('synthetic delivery failure');
+    });
+    await deliveryAgent.sendMessage('callback throws');
+    assert.equal(deliverySession.destroyCalls, 0, 'onResponse error must not destroy healthy CodexAgent');
+    assert.equal(deliveryAgent.isAlive(), true);
   } finally {
     loaded.restore();
   }

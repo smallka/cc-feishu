@@ -20,6 +20,8 @@ import {
 } from './work-directory';
 
 export interface CommandRouteTask {
+  evaluateSessionIntent?: boolean;
+  controlGeneration?: number;
   text: string;
   messageType: string;
   imagePaths?: string[];
@@ -29,8 +31,14 @@ export interface CommandRouteTask {
   };
 }
 
+export type SessionSwitchRunner = <T>(
+  chatId: string,
+  fn: (prepareSwitch: () => Promise<number>) => Promise<T>,
+) => Promise<T>;
+
 export interface CommandRouteOptions {
   getActiveTaskStatus: (chatId: string) => string | null;
+  runSessionSwitch?: SessionSwitchRunner;
   onActivity?: (event?: ActivityEvent) => void;
 }
 
@@ -419,6 +427,7 @@ function formatProviderSwitchMessage(
   provider: AgentProvider,
   result: { changed: boolean; cwd: string },
   resumeSupported: boolean,
+  droppedCount = 0,
 ): string {
   const lines = result.changed
     ? [
@@ -430,6 +439,10 @@ function formatProviderSwitchMessage(
       `当前已是 agent: ${provider}`,
       `工作目录: ${result.cwd}`,
     ];
+
+  if (droppedCount > 0) {
+    lines.push(`已清空 ${droppedCount} 条排队消息。`);
+  }
 
   const model = result.changed
     ? getConfiguredProviderModel(provider)
@@ -484,12 +497,25 @@ async function applyThoughtLevelSwitch(chatId: string, level: string): Promise<v
   }
 }
 
-async function executeMenuAction(chatId: string, action: MenuAction): Promise<void> {
+async function executeWithSessionSwitch<T>(
+  chatId: string,
+  options: CommandRouteOptions,
+  fn: (prepareSwitch: () => Promise<number>) => Promise<T>,
+): Promise<T> {
+  if (options.runSessionSwitch) {
+    return options.runSessionSwitch(chatId, fn);
+  }
+
+  return fn(async () => 0);
+}
+
+async function executeMenuAction(chatId: string, action: MenuAction, options: CommandRouteOptions): Promise<void> {
   if (action.type === 'resume_session') {
+    const startControlGeneration = chatManager.getControlGeneration(chatId);
     const result = await resumeSessionTarget(chatId, {
       sessionId: action.sessionId,
       cwd: action.cwd,
-    });
+    }, options, startControlGeneration);
     await messageService.sendTextMessage(chatId, result);
     return;
   }
@@ -507,7 +533,7 @@ async function executeMenuAction(chatId: string, action: MenuAction): Promise<vo
       return;
     }
 
-    await switchCwd(chatId, action.cwd);
+    await switchCwd(chatId, action.cwd, options);
     return;
   }
 
@@ -517,7 +543,7 @@ async function executeMenuAction(chatId: string, action: MenuAction): Promise<vo
       return;
     }
 
-    await switchCwd(chatId, action.cwd);
+    await switchCwd(chatId, action.cwd, options);
     return;
   }
 
@@ -536,26 +562,53 @@ async function executeMenuAction(chatId: string, action: MenuAction): Promise<vo
     return;
   }
 
-  const result = await chatManager.switchProvider(chatId, action.provider);
+  const { result, droppedCount } = chatManager.getProvider(chatId) === action.provider
+    ? { result: await chatManager.switchProvider(chatId, action.provider), droppedCount: 0 }
+    : await executeWithSessionSwitch(chatId, options, async (prepareSwitch) => {
+      const cleared = await prepareSwitch();
+      const switched = await chatManager.switchProvider(chatId, action.provider);
+      return { result: switched, droppedCount: cleared };
+    });
   await messageService.sendTextMessage(
     chatId,
-    formatProviderSwitchMessage(chatId, action.provider, result, chatManager.supportsSessionResume(chatId)),
+    formatProviderSwitchMessage(
+      chatId,
+      action.provider,
+      result,
+      chatManager.supportsSessionResume(chatId),
+      droppedCount,
+    ),
   );
 }
 
-async function switchCwd(chatId: string, cwd: string): Promise<void> {
-  await chatManager.switchCwd(chatId, cwd);
+async function switchCwd(chatId: string, cwd: string, options: CommandRouteOptions): Promise<void> {
+  let droppedCount = 0;
+  if (chatManager.getCurrentCwd(chatId) === cwd) {
+    await chatManager.switchCwd(chatId, cwd);
+  } else {
+    droppedCount = await executeWithSessionSwitch(chatId, options, async (prepareSwitch) => {
+      const cleared = await prepareSwitch();
+      await chatManager.switchCwd(chatId, cwd);
+      return cleared;
+    });
+  }
+
+  const droppedNotice = droppedCount > 0 ? `\n已清空 ${droppedCount} 条排队消息。` : '';
   if (chatManager.supportsSessionResume(chatId)) {
     try {
-      await messageService.sendCardMessage(chatId, await chatManager.listSessions(chatId));
+      const sessionsMarkdown = await chatManager.listSessions(chatId);
+      const payload = droppedCount > 0
+        ? `已清空 ${droppedCount} 条排队消息。\n\n${sessionsMarkdown}`
+        : sessionsMarkdown;
+      await messageService.sendCardMessage(chatId, payload);
     } catch (error: any) {
       await messageService.sendTextMessage(
         chatId,
-        `已切换工作目录: ${cwd}\n获取历史会话失败: ${error?.message ?? String(error)}`,
+        `已切换工作目录: ${cwd}${droppedNotice}\n获取历史会话失败: ${error?.message ?? String(error)}`,
       );
     }
   } else {
-    await messageService.sendTextMessage(chatId, `已切换工作目录: ${cwd}`);
+    await messageService.sendTextMessage(chatId, `已切换工作目录: ${cwd}${droppedNotice}`);
   }
 }
 
@@ -566,7 +619,7 @@ function formatValidChoices(validChoices: number[]): string {
   return validChoices.join('、');
 }
 
-async function handleMenuSelection(chatId: string, text: string): Promise<boolean> {
+async function handleMenuSelection(chatId: string, text: string, options: CommandRouteOptions): Promise<boolean> {
   const resolved = menuContext.resolve(chatId, text);
   if (!resolved) {
     return false;
@@ -574,7 +627,7 @@ async function handleMenuSelection(chatId: string, text: string): Promise<boolea
 
   switch (resolved.kind) {
     case 'selected':
-      await executeMenuAction(chatId, resolved.action);
+      await executeMenuAction(chatId, resolved.action, options);
       return true;
     case 'cancelled':
       await messageService.sendTextMessage(chatId, '已取消当前选择。');
@@ -597,13 +650,30 @@ async function sendMenu(chatId: string, context: Omit<MenuContext, 'expiresAt'>)
   await messageService.sendCardMessage(chatId, renderMenu(activeMenu));
 }
 
-async function resumeSessionTarget(chatId: string, target: SessionTarget): Promise<string> {
+async function resumeSessionTarget(
+  chatId: string,
+  target: SessionTarget,
+  options: CommandRouteOptions,
+  expectedControlGeneration?: number,
+): Promise<string> {
+  if (
+    expectedControlGeneration !== undefined
+    && chatManager.getControlGeneration(chatId) !== expectedControlGeneration
+  ) {
+    return '会话已切换，本次恢复已取消。';
+  }
+
   if (!isDirectoryAvailable(target.cwd)) {
     return getInvalidBindingText(target.cwd);
   }
 
-  await chatManager.switchCwd(chatId, target.cwd);
-  return chatManager.resumeSession(chatId, target.sessionId);
+  return executeWithSessionSwitch(chatId, options, async (prepareSwitch) => (
+    chatManager.resumeSession(chatId, target.sessionId, {
+      expectedCwd: target.cwd,
+      expectedControlGeneration,
+      beforeCommit: prepareSwitch,
+    })
+  ));
 }
 
 export function getInvalidStoredBinding(chatId: string): { cwd: string; updatedAt: string } | null {
@@ -843,7 +913,7 @@ export async function handleMessageCommand(
       return { kind: 'command' };
     }
 
-    await switchCwd(chatId, target);
+    await switchCwd(chatId, target, options);
     return { kind: 'command' };
   }
 
@@ -893,6 +963,7 @@ export async function handleMessageCommand(
       return { kind: 'command' };
     }
 
+    const startControlGeneration = chatManager.getControlGeneration(chatId);
     try {
       if (/^\d+$/.test(input)) {
         const index = Number(input);
@@ -902,6 +973,10 @@ export async function handleMessageCommand(
         }
 
         const { sessions, total } = await chatManager.getSessionSnapshot(chatId, Number.MAX_SAFE_INTEGER);
+        if (chatManager.getControlGeneration(chatId) !== startControlGeneration) {
+          await messageService.sendTextMessage(chatId, '会话已切换，本次恢复已取消。');
+          return { kind: 'command' };
+        }
         if (index > sessions.length) {
           await messageService.sendTextMessage(
             chatId,
@@ -914,26 +989,34 @@ export async function handleMessageCommand(
         const result = await resumeSessionTarget(chatId, {
           sessionId: target.sessionId,
           cwd: target.cwd,
-        });
+        }, options, startControlGeneration);
         await messageService.sendTextMessage(chatId, result);
         return { kind: 'command' };
       }
 
       const target = await chatManager.resolveResumeTargetBySessionId(chatId, input);
+      if (chatManager.getControlGeneration(chatId) !== startControlGeneration) {
+        await messageService.sendTextMessage(chatId, '会话已切换，本次恢复已取消。');
+        return { kind: 'command' };
+      }
       if (!target) {
         await messageService.sendTextMessage(chatId, `会话不存在: ${input}\n使用 /resume 查看可用的 sessions`);
         return { kind: 'command' };
       }
 
-      const result = await resumeSessionTarget(chatId, target);
+      const result = await resumeSessionTarget(chatId, target, options, startControlGeneration);
       await messageService.sendTextMessage(chatId, result);
     } catch (error: any) {
+      if (chatManager.getControlGeneration(chatId) !== startControlGeneration) {
+        await messageService.sendTextMessage(chatId, '会话已切换，本次恢复已取消。');
+        return { kind: 'command' };
+      }
       await messageService.sendTextMessage(chatId, `恢复会话失败: ${error?.message ?? String(error)}`);
     }
     return { kind: 'command' };
   }
 
-  if (await handleMenuSelection(chatId, text)) {
+  if (task.messageType === 'text' && await handleMenuSelection(chatId, text, options)) {
     return { kind: 'command' };
   }
 
@@ -944,11 +1027,39 @@ export async function handleMessageCommand(
 
   clearMenuSelection(chatId);
 
+  if (
+    task.controlGeneration !== undefined
+    && chatManager.getControlGeneration(chatId) !== task.controlGeneration
+  ) {
+    logger.debug('Dropping stale queued agent task before typing reaction', {
+      messageId: message.message_id,
+      chatId,
+      expectedControlGen: task.controlGeneration,
+      currentControlGen: chatManager.getControlGeneration(chatId),
+    });
+    return { kind: 'agent_message' };
+  }
+
   const reactionId = await messageService.addReaction(message.message_id, 'Typing');
   try {
+    if (
+      task.controlGeneration !== undefined
+      && chatManager.getControlGeneration(chatId) !== task.controlGeneration
+    ) {
+      logger.debug('Dropping stale queued agent task after typing reaction', {
+        messageId: message.message_id,
+        chatId,
+        expectedControlGen: task.controlGeneration,
+        currentControlGen: chatManager.getControlGeneration(chatId),
+      });
+      return { kind: 'agent_message' };
+    }
+
     await chatManager.sendMessage(chatId, text, {
       onActivity: options.onActivity,
       imagePaths: task.imagePaths,
+      evaluateSessionIntent: task.evaluateSessionIntent,
+      expectedControlGeneration: task.controlGeneration,
     });
   } finally {
     options.onActivity?.({
