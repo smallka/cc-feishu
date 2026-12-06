@@ -202,6 +202,40 @@ async function main(): Promise<void> {
     assert.equal(bindings.has('oc_group_invalid'), false, 'invalid normalized group name should not create a binding');
     assert.match((textMessages.get('oc_group_invalid') ?? []).join('\n'), /请使用 \/cd <路径> 手动绑定/);
 
+    // Concurrent first messages share the lookup, binding, and notification, including failures.
+    for (const outcome of ['bound', 'unbound', 'error'] as const) {
+      const chatId = `oc_concurrent_${outcome}`;
+      let lookups = 0;
+      let releaseLookup!: () => void;
+      const lookupGate = new Promise<void>(resolve => { releaseLookup = resolve; });
+      chatService.getChatName = async () => {
+        lookups++;
+        await lookupGate;
+        if (outcome === 'error') throw new Error('lookup failed');
+        return outcome === 'bound' ? 'concurrent-repo' : null;
+      };
+      const received: string[] = [];
+      chatManager.sendMessage = async (_id, text) => { received.push(text); };
+      const first = handleMessage(createTextEvent(`om_concurrent_${outcome}_1`, chatId, 'first'));
+      const second = handleMessage(createTextEvent(`om_concurrent_${outcome}_2`, chatId, 'second'));
+      assert.equal(lookups, 1, 'concurrent auto-bind should execute once per chat');
+      releaseLookup();
+      const results = await Promise.allSettled([first, second]);
+      if (outcome === 'error') {
+        assert.ok(results.every(result => result.status === 'rejected'));
+      } else {
+        assert.ok(results.every(result => result.status === 'fulfilled'));
+        assert.equal((textMessages.get(chatId) ?? []).length, 1, 'auto-bind notice must not be duplicated');
+      }
+      for (let i = 0; i < 10; i++) await new Promise<void>(resolve => setImmediate(resolve));
+      assert.deepEqual(received, outcome === 'bound' ? ['first', 'second'] : []);
+      if (outcome !== 'bound') {
+        chatService.getChatName = async () => { lookups++; return null; };
+        await handleMessage(createTextEvent(`om_concurrent_${outcome}_retry`, chatId, 'retry'));
+        assert.equal(lookups, 2, 'settled/rejected auto-bind entries must be removed for retries');
+      }
+    }
+
     console.log('group-chat-auto-bind.test.ts passed');
   } finally {
     config.agent.workRoot = originalWorkRoot;

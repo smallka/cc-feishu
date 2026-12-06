@@ -34,6 +34,7 @@ const processedMessages = new Set<string>();
 const MAX_CACHE_SIZE = 500;
 let acceptingMessages = true;
 const MESSAGE_IDLE_TIMEOUT_MS = 300000;
+const autoBindInFlight = new Map<string, Promise<{ bound: boolean; notified: boolean }>>();
 
 interface MessageProcessingOptions {
   onActivity?: (event?: ActivityEvent) => void;
@@ -102,7 +103,21 @@ function buildAutoBindMessage(
   return lines.join('\n');
 }
 
-async function autoBindGroupDirectory(chatId: string): Promise<{ bound: boolean; notified: boolean }> {
+function autoBindGroupDirectory(chatId: string): Promise<{ bound: boolean; notified: boolean }> {
+  const existing = autoBindInFlight.get(chatId);
+  if (existing) {
+    return existing;
+  }
+  const pending = performAutoBindGroupDirectory(chatId).finally(() => {
+    if (autoBindInFlight.get(chatId) === pending) {
+      autoBindInFlight.delete(chatId);
+    }
+  });
+  autoBindInFlight.set(chatId, pending);
+  return pending;
+}
+
+async function performAutoBindGroupDirectory(chatId: string): Promise<{ bound: boolean; notified: boolean }> {
   const chatName = await chatService.getChatName(chatId);
   if (!chatName) {
     await messageService.sendTextMessage(
@@ -192,7 +207,7 @@ async function prepareMessageTask(data: MessageEvent): Promise<void> {
 
   let binding = chatBindingStore.get(chatId);
   let bindingValid = !binding || isDirectoryAvailable(binding.cwd);
-  const hasActiveMenuSelection = isMenuSelectionInput(parsedTask.text) && menuContext.get(chatId) !== null;
+  const hasActiveMenuSelection = isMenuSelectionInput(parsedTask.text) && menuContext.hasPending(chatId);
 
   let access = resolveChatAccess({
     text: parsedTask.text,
@@ -286,8 +301,7 @@ async function handleImmediateStop(chatId: string): Promise<void> {
 
 async function handleImmediateReset(chatId: string): Promise<void> {
   menuContext.clear(chatId);
-  const droppedCount = workloadQueue.clear(chatId);
-  await chatManager.interrupt(chatId).catch(() => 'error');
+  const droppedCount = await prepareSessionSwitch(chatId);
   const invalidBinding = getInvalidStoredBinding(chatId);
   const cwd = await chatManager.reset(chatId);
   if (invalidBinding) {
@@ -297,6 +311,15 @@ async function handleImmediateReset(chatId: string): Promise<void> {
 
   const droppedSuffix = droppedCount > 0 ? `，已清空 ${droppedCount} 条排队消息` : '';
   await messageService.sendTextMessage(chatId, `会话已重置${droppedSuffix}，可以开始新的对话。\n工作目录: ${cwd}`);
+}
+
+async function prepareSessionSwitch(chatId: string): Promise<number> {
+  const droppedCount = workloadQueue.clear(chatId);
+  await chatManager.interrupt(chatId).catch(() => 'error');
+  if (droppedCount > 0) {
+    logger.info('Cleared queued messages before session switch', { chatId, droppedCount });
+  }
+  return droppedCount;
 }
 
 async function handleImmediateStatus(task: ParsedMessageTask): Promise<void> {
@@ -312,7 +335,7 @@ async function handleImmediateStatus(task: ParsedMessageTask): Promise<void> {
 async function handleControlMessage(task: ParsedMessageTask): Promise<boolean> {
   const { text } = task;
   const chatId = task.data.message.chat_id;
-  const hasActiveMenuSelection = isMenuSelectionInput(text) && menuContext.get(chatId) !== null;
+  const hasActiveMenuSelection = isMenuSelectionInput(text) && menuContext.hasPending(chatId);
 
   if (text === '/stop') {
     await handleImmediateStop(chatId);
@@ -343,6 +366,7 @@ async function handleControlMessage(task: ParsedMessageTask): Promise<boolean> {
     message: task.data.message,
   }, {
     getActiveTaskStatus: chatId => workloadQueue.getActiveTaskStatus(chatId),
+    prepareSessionSwitch,
   });
 
   return handled.kind === 'command';
@@ -379,6 +403,7 @@ async function handleQueuedWorkload(
 
   const result = await handleMessageCommand({ ...task, message }, {
     getActiveTaskStatus: chatId => workloadQueue.getActiveTaskStatus(chatId),
+    prepareSessionSwitch,
     onActivity: options?.onActivity,
   });
 

@@ -20,6 +20,7 @@ interface DecideSessionOptions {
   text: string;
   workdayCutoffHour?: number;
   allowImplicitContinue?: boolean;
+  evaluateSessionIntent?: boolean;
 }
 
 const DEFAULT_WORKDAY_CUTOFF_HOUR = 5;
@@ -27,11 +28,13 @@ const HOUR_MS = 60 * 60 * 1000;
 
 const EXPLICIT_NEW_PATTERNS = [
   /^\/new\b/i,
-  /\breset\b/i,
-  /新开/,
+  /^reset(?:\s+(?:session|chat))?[。.!！?？]*$/i,
+  /^新开[。.!！?？]*$/,
+  /新开(?:一个)?(?:会话|对话|话题|聊天)/,
   /换个话题/,
-  /重新开始/,
-  /从头开始/,
+  /^(?:重新开始|从头开始)[。.!！?？]*$/,
+  /(?:重新开始|从头开始)(?:一个)?(?:会话|对话|聊天)/,
+  /^(?:请|帮我|麻烦)?(?:重新开始|从头开始)(?:$|[，,。.!！:：\s]|吧|一下)/,
   /重置(?:会话|对话)/,
   /(?:不要|别|不用)(?:接上文|接着|沿用|延续|继续)/,
 ];
@@ -73,11 +76,19 @@ export function isSameWorkday(previousAtMs: number, currentAtMs: number, cutoffH
 }
 
 export function decideSession(options: DecideSessionOptions): SessionDecision {
-  if (hasExplicitNewSessionIntent(options.text)) {
+  if (options.evaluateSessionIntent !== false && hasExplicitNewSessionIntent(options.text)) {
     return { mode: 'new', reason: 'explicit_new' };
   }
 
-  if (hasExplicitContinueSessionIntent(options.text)) {
+  if (
+    options.previousAtMs !== undefined
+    && options.allowImplicitContinue !== false
+    && isSameWorkday(options.previousAtMs, options.currentAtMs, options.workdayCutoffHour)
+  ) {
+    return { mode: 'continue', reason: 'same_workday' };
+  }
+
+  if (options.evaluateSessionIntent !== false && hasExplicitContinueSessionIntent(options.text)) {
     return options.previousAtMs === undefined
       ? { mode: 'new', reason: 'continue_unavailable' }
       : { mode: 'continue', reason: 'explicit_continue' };

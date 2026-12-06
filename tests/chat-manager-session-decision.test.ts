@@ -134,6 +134,17 @@ function createHarness(initialNow: number) {
 }
 
 async function main(): Promise<void> {
+  for (const text of ['继续实现', '接着写', '帮我查一下 git reset 的用法', 'CSS reset 怎么写',
+    '点击 reset 按钮没反应', '新开一个分支', '动画怎么重新开始播放']) {
+    const harness = createHarness(at('2026-05-16T10:00:00+08:00'));
+    harness.seedChat(at('2026-05-16T09:00:00+08:00'));
+    await harness.manager.sendMessage('oc_session', '先检查代码');
+    const agent = harness.createdAgents[0];
+    await harness.manager.sendMessage('oc_session', text);
+    assert.equal(agent.destroyCalls, 0, text);
+    assert.equal(harness.createdAgents.length, 1);
+    assert.deepEqual(harness.notices, [], 'same-workday continuation is silent');
+  }
   {
     const harness = createHarness(at('2026-05-16T00:30:00+08:00'));
     harness.seedChat(at('2026-05-15T23:30:00+08:00'));

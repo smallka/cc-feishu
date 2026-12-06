@@ -46,7 +46,7 @@ async function main(): Promise<void> {
     let destroyCalled = false;
 
     agent.onError((err) => errors.push(err));
-    agent.onResponse((text) => responses.push(text));
+    agent.onResponse((text) => { responses.push(text); });
 
     let callCount = 0;
     (agent as any).session = {
@@ -85,6 +85,21 @@ async function main(): Promise<void> {
     assert.equal(responses.length, 1);
     assert.match(responses[0], /仅执行了工具调用/);
     assert.equal(agent.isAlive(), true);
+    let callbackStarted!: () => void;
+    const started = new Promise<void>(resolve => { callbackStarted = resolve; });
+    let releaseResponse!: () => void;
+    const responseGate = new Promise<void>(resolve => { releaseResponse = resolve; });
+    let finished = false;
+    agent.onResponse(async text => {
+      assert.match(text, /仅执行了工具调用/);
+      callbackStarted();
+      await responseGate;
+    });
+    const turn = agent.sendMessage('await delivery').then(() => { finished = true; });
+    await started;
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(finished, false, 'AGY must await response delivery');
+    releaseResponse(); await turn;
   }
 
   console.log('agy-agent.test.ts passed');
