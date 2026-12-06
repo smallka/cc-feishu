@@ -81,20 +81,48 @@ export class CLILauncher {
   }
 
   kill(): Promise<void> {
-    return new Promise((resolve) => {
+    return new Promise((resolve, reject) => {
       if (!this.process) {
         resolve();
         return;
       }
-      this.process.on('exit', () => resolve());
-      this.process.kill('SIGTERM');
-      // 5 秒后强制 kill
-      setTimeout(() => {
-        if (this.process && !this.process.killed) {
-          this.process.kill('SIGKILL');
+      const proc = this.process;
+      let settled = false;
+      const onExit = () => {
+        if (settled) {
+          return;
         }
+        settled = true;
+        clearTimeout(killTimer);
+        resolve();
+      };
+      const killTimer = setTimeout(() => {
+        if (settled) {
+          return;
+        }
+        try {
+          if (this.process === proc && !proc.killed) {
+            proc.kill('SIGKILL');
+          }
+        } catch (err) {
+          settled = true;
+          proc.removeListener('exit', onExit);
+          reject(err);
+          return;
+        }
+        settled = true;
+        proc.removeListener('exit', onExit);
         resolve();
       }, 5000);
+      proc.once('exit', onExit);
+      try {
+        proc.kill('SIGTERM');
+      } catch (err) {
+        settled = true;
+        clearTimeout(killTimer);
+        proc.removeListener('exit', onExit);
+        reject(err);
+      }
     });
   }
 }

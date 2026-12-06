@@ -53,6 +53,8 @@ export class ChatWorkloadQueue<TTask> {
   private readonly queuedTasks = new Map<string, TTask[]>();
   private readonly activeProcessors = new Map<string, Promise<void>>();
   private readonly pausedChats = new Map<string, number>();
+  private readonly activePauseScopes = new Set<Promise<void>>();
+  private stopping = false;
   private readonly describeTask: (task: TTask) => ChatWorkloadDescription;
   private readonly processTask: (task: TTask, context: ChatWorkloadProcessorContext) => Promise<void>;
   private readonly stalledTaskHeartbeatNotifier?: (chatId: string, text: string) => Promise<void>;
@@ -71,6 +73,14 @@ export class ChatWorkloadQueue<TTask> {
 
   enqueue(task: TTask): number {
     const description = this.describeTask(task);
+    if (this.stopping) {
+      logger.warn('Dropping message because workload queue is stopping', {
+        messageId: description.messageId,
+        chatId: description.chatId,
+      });
+      return 0;
+    }
+
     const queue = this.queuedTasks.get(description.chatId) ?? [];
     queue.push(task);
     this.queuedTasks.set(description.chatId, queue);
@@ -111,7 +121,7 @@ export class ChatWorkloadQueue<TTask> {
     const currentCount = this.pausedChats.get(chatId) ?? 0;
     if (currentCount <= 1) {
       this.pausedChats.delete(chatId);
-      if (this.hasQueuedMessages(chatId)) {
+      if (!this.stopping && this.hasQueuedMessages(chatId)) {
         this.scheduleChatProcessor(chatId);
       }
       return;
@@ -126,11 +136,19 @@ export class ChatWorkloadQueue<TTask> {
 
   async runWithChatPaused<T>(chatId: string, fn: () => Promise<T>): Promise<T> {
     this.pauseChat(chatId);
-    try {
-      return await fn();
-    } finally {
-      this.resumeChat(chatId);
-    }
+    const taskPromise = (async () => {
+      try {
+        return await fn();
+      } finally {
+        this.resumeChat(chatId);
+      }
+    })();
+    const tracked = taskPromise.then(() => undefined, () => undefined);
+    this.activePauseScopes.add(tracked);
+    void tracked.finally(() => {
+      this.activePauseScopes.delete(tracked);
+    });
+    return await taskPromise;
   }
 
   getChatQueueLength(chatId: string): number {
@@ -178,17 +196,46 @@ export class ChatWorkloadQueue<TTask> {
   }
 
   async stop(): Promise<void> {
-    await Promise.all(Array.from(this.activeProcessors.values()));
+    this.stopping = true;
+    const cancelledQueuedTasks = this.clearAllQueuedTasks();
+    if (cancelledQueuedTasks > 0) {
+      logger.info('Cancelled unstarted queued tasks during queue stop', {
+        cancelledQueuedTasks,
+      });
+    }
+
+    while (this.activePauseScopes.size > 0 || this.activeProcessors.size > 0) {
+      const pending: Array<Promise<unknown>> = [
+        ...this.activePauseScopes,
+        ...this.activeProcessors.values(),
+      ];
+      await Promise.all(pending);
+      const extraCancelled = this.clearAllQueuedTasks();
+      if (extraCancelled > 0) {
+        logger.info('Cancelled late queued tasks during queue stop', {
+          cancelledQueuedTasks: extraCancelled,
+        });
+      }
+    }
+  }
+
+  private clearAllQueuedTasks(): number {
+    let droppedCount = 0;
+    for (const queue of this.queuedTasks.values()) {
+      droppedCount += queue.length;
+    }
+    this.queuedTasks.clear();
+    return droppedCount;
   }
 
   private scheduleChatProcessor(chatId: string): void {
-    if (this.isChatPaused(chatId) || this.activeProcessors.has(chatId)) {
+    if (this.stopping || this.isChatPaused(chatId) || this.activeProcessors.has(chatId)) {
       return;
     }
 
     const processor = this.processChatQueue(chatId).finally(() => {
       this.activeProcessors.delete(chatId);
-      if (!this.isChatPaused(chatId) && this.hasQueuedMessages(chatId)) {
+      if (!this.stopping && !this.isChatPaused(chatId) && this.hasQueuedMessages(chatId)) {
         this.scheduleChatProcessor(chatId);
       }
     });
@@ -198,7 +245,7 @@ export class ChatWorkloadQueue<TTask> {
 
   private async processChatQueue(chatId: string): Promise<void> {
     while (true) {
-      if (this.isChatPaused(chatId)) {
+      if (this.stopping || this.isChatPaused(chatId)) {
         return;
       }
 

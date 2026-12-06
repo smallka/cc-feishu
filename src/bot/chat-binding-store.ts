@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'fs';
 import path from 'path';
 
 import config, { type AgentProvider } from '../config';
@@ -71,29 +71,31 @@ export class ChatBindingStore {
   setChatState(chatId: string, input: PersistedChatStateInput): PersistedChatState {
     const document = this.readDocument();
     const chatStates = document.chatStates ?? {};
-    const state: PersistedChatState = {
-      ...(input.provider && VALID_PROVIDERS.has(input.provider) ? { provider: input.provider } : {}),
-      ...(typeof input.modelOverride === 'string' && input.modelOverride.trim()
-        ? { modelOverride: input.modelOverride.trim() }
-        : {}),
-      ...(typeof input.modeOverride === 'string' && input.modeOverride.trim()
-        ? { modeOverride: input.modeOverride.trim() }
-        : {}),
-      ...(typeof input.thoughtLevelOverride === 'string' && input.thoughtLevelOverride.trim()
-        ? { thoughtLevelOverride: input.thoughtLevelOverride.trim() }
-        : {}),
-      ...(typeof input.sessionId === 'string' && input.sessionId.trim()
-        ? { sessionId: input.sessionId.trim() }
-        : {}),
-      ...(typeof input.lastActiveAt === 'number' && Number.isFinite(input.lastActiveAt)
-        ? { lastActiveAt: input.lastActiveAt }
-        : {}),
-      updatedAt: new Date().toISOString(),
-    };
+    const state = buildPersistedChatState(input, new Date().toISOString());
     chatStates[chatId] = state;
     document.chatStates = chatStates;
     this.writeDocument(document);
     return state;
+  }
+
+  setBindingAndChatState(
+    chatId: string,
+    cwd: string,
+    input: PersistedChatStateInput,
+  ): { binding: ChatBinding; chatState: PersistedChatState } {
+    const document = this.readDocument();
+    const nowIso = new Date().toISOString();
+    const binding: ChatBinding = {
+      cwd,
+      updatedAt: nowIso,
+    };
+    const state = buildPersistedChatState(input, nowIso);
+    document.bindings[chatId] = binding;
+    const chatStates = document.chatStates ?? {};
+    chatStates[chatId] = state;
+    document.chatStates = chatStates;
+    this.writeDocument(document);
+    return { binding, chatState: state };
   }
 
   clearChatState(chatId: string): void {
@@ -133,7 +135,8 @@ export class ChatBindingStore {
   }
 
   private writeDocument(document: ChatBindingsDocument): void {
-    mkdirSync(path.dirname(this.filePath), { recursive: true });
+    const dir = path.dirname(this.filePath);
+    mkdirSync(dir, { recursive: true });
     const serialized: ChatBindingsDocument = {
       version: 1,
       bindings: document.bindings,
@@ -141,8 +144,44 @@ export class ChatBindingStore {
         ? { chatStates: document.chatStates }
         : {}),
     };
-    writeFileSync(this.filePath, `${JSON.stringify(serialized, null, 2)}\n`, 'utf8');
+    const payload = `${JSON.stringify(serialized, null, 2)}\n`;
+    const tempPath = `${this.filePath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    try {
+      writeFileSync(tempPath, payload, 'utf8');
+      renameSync(tempPath, this.filePath);
+    } catch (error) {
+      try {
+        if (existsSync(tempPath)) {
+          unlinkSync(tempPath);
+        }
+      } catch {
+        // Ignore temp file cleanup errors.
+      }
+      throw error;
+    }
   }
+}
+
+function buildPersistedChatState(input: PersistedChatStateInput, updatedAt: string): PersistedChatState {
+  return {
+    ...(input.provider && VALID_PROVIDERS.has(input.provider) ? { provider: input.provider } : {}),
+    ...(typeof input.modelOverride === 'string' && input.modelOverride.trim()
+      ? { modelOverride: input.modelOverride.trim() }
+      : {}),
+    ...(typeof input.modeOverride === 'string' && input.modeOverride.trim()
+      ? { modeOverride: input.modeOverride.trim() }
+      : {}),
+    ...(typeof input.thoughtLevelOverride === 'string' && input.thoughtLevelOverride.trim()
+      ? { thoughtLevelOverride: input.thoughtLevelOverride.trim() }
+      : {}),
+    ...(typeof input.sessionId === 'string' && input.sessionId.trim()
+      ? { sessionId: input.sessionId.trim() }
+      : {}),
+    ...(typeof input.lastActiveAt === 'number' && Number.isFinite(input.lastActiveAt)
+      ? { lastActiveAt: input.lastActiveAt }
+      : {}),
+    updatedAt,
+  };
 }
 
 function normalizePersistedChatState(raw: PersistedChatState): PersistedChatState | null {

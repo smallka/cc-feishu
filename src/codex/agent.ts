@@ -18,6 +18,7 @@ export class CodexAgent implements ChatAgent {
   private readonly session: CodexMinimalSession;
   private readonly startTime: number;
   private destroyed = false;
+  private sessionClosed = false;
   private initialized = false;
   private onResponseCallback: OnResponseCallback | null = null;
   private onErrorCallback: OnErrorCallback | null = null;
@@ -131,12 +132,13 @@ export class CodexAgent implements ChatAgent {
   }
 
   async destroy(error?: Error): Promise<void> {
-    if (this.destroyed) {
+    if (this.destroyed && this.sessionClosed) {
       return;
     }
 
+    const firstDestroy = !this.destroyed;
     this.destroyed = true;
-    const hadRunningTurn = this.session.isRunning();
+    const hadRunningTurn = firstDestroy && this.session.isRunning();
     if (hadRunningTurn) {
       this.session.interrupt();
     }
@@ -144,6 +146,7 @@ export class CodexAgent implements ChatAgent {
     let closeError: Error | null = null;
     try {
       await this.session.destroy();
+      this.sessionClosed = true;
     } catch (sessionError) {
       closeError = sessionError instanceof Error
         ? sessionError
@@ -151,6 +154,7 @@ export class CodexAgent implements ChatAgent {
       logger.error('[CodexAgent] Failed to close session', {
         chatId: this.chatId,
         agentId: this.agentId,
+        isRetry: !firstDestroy,
         error: closeError.message,
       });
     }
@@ -159,11 +163,12 @@ export class CodexAgent implements ChatAgent {
       chatId: this.chatId,
       agentId: this.agentId,
       hadRunningTurn,
+      isRetry: !firstDestroy,
       hasError: !!error,
       error: error?.message,
     });
 
-    if (error && this.onErrorCallback) {
+    if (firstDestroy && error && this.onErrorCallback) {
       try {
         this.onErrorCallback(error);
       } catch (callbackError) {

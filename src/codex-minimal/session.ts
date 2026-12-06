@@ -178,8 +178,15 @@ export class CodexMinimalSession {
       return await this.closePromise;
     }
 
-    this.closePromise = this.closeInternal();
-    return await this.closePromise;
+    const closeTask = this.closeInternal();
+    this.closePromise = closeTask;
+    try {
+      await closeTask;
+    } finally {
+      if (this.closePromise === closeTask) {
+        this.closePromise = null;
+      }
+    }
   }
 
   async destroy(): Promise<void> {
@@ -194,28 +201,29 @@ export class CodexMinimalSession {
     this.state = 'closing';
     const process = this.appServerProcess;
 
+    this.rpcClient?.closeAllPending(new Error('CodexMinimalSession closed.'));
+    this.rpcClient = null;
+    this.activeTurnId = null;
+    if (this.activeTurn && !this.activeTurn.settled) {
+      this.rejectTurn(this.activeTurn, new Error('CodexMinimalSession closed.'));
+    }
+    this.activeTurn = null;
+
     if (!process) {
-      this.rpcClient?.closeAllPending(new Error('CodexMinimalSession closed.'));
-      this.rpcClient = null;
-      this.activeTurnId = null;
-      this.activeTurn = null;
       this.state = 'closed';
       return;
     }
 
     try {
       await process.stop();
-    } finally {
-      this.rpcClient?.closeAllPending(new Error('CodexMinimalSession closed.'));
-      this.rpcClient = null;
-      this.appServerProcess = null;
-      this.activeTurnId = null;
-      if (this.activeTurn && !this.activeTurn.settled) {
-        this.rejectTurn(this.activeTurn, new Error('CodexMinimalSession closed.'));
-      }
-      this.activeTurn = null;
-      this.state = 'closed';
+    } catch (error) {
+      // Preserve appServerProcess and mark broken so a subsequent destroy() retry can stop it.
+      this.state = 'broken';
+      throw error;
     }
+
+    this.appServerProcess = null;
+    this.state = 'closed';
   }
 
   private async runTurn(text: string, options?: CodexMinimalSendMessageOptions): Promise<SendMessageResult> {

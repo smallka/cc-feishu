@@ -1113,18 +1113,27 @@ export class AgyAcpSession {
     }
 
     this.detachProcessListeners();
-    this.acpProcess = null;
     this.rpcClient = null;
+    this.sessionId = null;
 
     rpcToClose?.closeAllPending(new Error('AGY ACP session closed.'));
 
-    try {
-      if (processToStop) {
-        await processToStop.stop();
-      }
-    } finally {
+    if (!processToStop) {
+      this.acpProcess = null;
       this.state = 'closed';
+      return;
     }
+
+    try {
+      await processToStop.stop();
+    } catch (error) {
+      // Keep acpProcess and mark broken so a retry close()/destroy() can stop it.
+      this.state = 'broken';
+      throw error;
+    }
+
+    this.acpProcess = null;
+    this.state = 'closed';
   }
 
   private detachProcessListeners(): void {

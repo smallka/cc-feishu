@@ -35,6 +35,7 @@ const MAX_CACHE_SIZE = 500;
 let acceptingMessages = true;
 const MESSAGE_IDLE_TIMEOUT_MS = 300000;
 const autoBindInFlight = new Map<string, Promise<{ bound: boolean; notified: boolean }>>();
+const activeIncomingHandlers = new Set<Promise<void>>();
 
 interface MessageProcessingOptions {
   onActivity?: (event?: ActivityEvent) => void;
@@ -209,7 +210,13 @@ async function performAutoBindGroupDirectory(chatId: string): Promise<{ bound: b
 }
 
 export function handleMessage(data: MessageEvent): Promise<void> {
-  return prepareMessageTask(data);
+  const pending = prepareMessageTask(data);
+  const tracked = pending.then(() => undefined, () => undefined);
+  activeIncomingHandlers.add(tracked);
+  void tracked.finally(() => {
+    activeIncomingHandlers.delete(tracked);
+  });
+  return pending;
 }
 
 async function prepareMessageTask(data: MessageEvent): Promise<void> {
@@ -308,6 +315,14 @@ async function prepareMessageTask(data: MessageEvent): Promise<void> {
     return;
   }
 
+  if (!acceptingMessages) {
+    logger.warn('Dropping materialized message because handler is stopping', {
+      messageId: message.message_id,
+      chatId,
+    });
+    return;
+  }
+
   if (chatManager.getControlGeneration(chatId) !== controlGeneration) {
     logger.info('Dropping materialized message because session switched during intake', {
       messageId: message.message_id,
@@ -326,7 +341,14 @@ export async function stopMessageHandling(): Promise<void> {
   acceptingMessages = false;
   logger.info('Stopping message handler', {
     queuedMessages: workloadQueue.getTotalQueuedMessages(),
+    activeHandlers: activeIncomingHandlers.size,
   });
+
+  const initialQueueStop = workloadQueue.stop();
+  while (activeIncomingHandlers.size > 0) {
+    await Promise.all(Array.from(activeIncomingHandlers));
+  }
+  await initialQueueStop;
   await workloadQueue.stop();
   logger.info('Message handler stopped');
 }

@@ -19,14 +19,18 @@ const { ChatManager, chatManager, splitTextIntoChunks } = require('../src/bot/ch
 const { ChatWorkloadQueue } = require('../src/bot/chat-workload-queue') as typeof import('../src/bot/chat-workload-queue');
 const { MenuContextStore } = require('../src/bot/menu-context') as typeof import('../src/bot/menu-context');
 const menuContext = (require('../src/bot/menu-context') as typeof import('../src/bot/menu-context')).default;
-const { chatBindingStore } = require('../src/bot/chat-binding-store') as typeof import('../src/bot/chat-binding-store');
-const { handleMessage } = require('../src/handlers/message.handler') as typeof import('../src/handlers/message.handler');
+const { ChatBindingStore: RealChatBindingStore, chatBindingStore } = require('../src/bot/chat-binding-store') as typeof import('../src/bot/chat-binding-store');
+const { handleMessage, stopMessageHandling } = require('../src/handlers/message.handler') as typeof import('../src/handlers/message.handler');
 const chatService = (require('../src/services/chat.service') as typeof import('../src/services/chat.service')).default;
 const feishuClient = (require('../src/bot/client') as typeof import('../src/bot/client')).default;
 const messageServiceModule = require('../src/services/message.service') as typeof import('../src/services/message.service');
 const messageService = messageServiceModule.default;
 const { FeishuApiError } = messageServiceModule;
 const { CLIBridge } = require('../src/claude/bridge') as typeof import('../src/claude/bridge');
+const { CLILauncher } = require('../src/claude/launcher') as typeof import('../src/claude/launcher');
+const { Agent: ClaudeAgent } = require('../src/claude/agent') as typeof import('../src/claude/agent');
+const { CodexAgent } = require('../src/codex/agent') as typeof import('../src/codex/agent');
+const { AgyAgent } = require('../src/agy/agent') as typeof import('../src/agy/agent');
 
 interface Deferred<T = void> {
   promise: Promise<T>;
@@ -479,12 +483,12 @@ async function testChatManagerConcurrencyAndDelivery(): Promise<void> {
       await manager2.sendMessage('oc_order', 'm2');
       assert.deepEqual(events, ['text:fallback bod']);
 
-      // 5c: Hanging card send times out and falls back without deadlocking queue
+      // 5c: Hanging card send times out (unknown outcome) without duplicating plain-text body or deadlocking queue
       events.length = 0;
       cardFailMode = 'timeout';
       nextReply = 'after timeout';
       await manager2.sendMessage('oc_order', 'm3');
-      assert.deepEqual(events, ['text:after timeou']);
+      assert.deepEqual(events, ['text:回复发送超时，若未收到完']);
 
       // 5d: Mid-chunk session switch stops remaining chunks immediately
       events.length = 0;
@@ -1274,11 +1278,750 @@ async function testFeishuBusinessCodeHandling(): Promise<void> {
   }
 }
 
+async function testTransportTimeoutIdempotencyAndLateReaction(): Promise<void> {
+  const origGetClient = feishuClient.getClient.bind(feishuClient);
+  const { store } = createMemoryBindingStore();
+
+  try {
+    // 1. Verify Axios request interceptor injects signal & remaining timeout from request context
+    {
+      const realClient = origGetClient();
+      const requestHandlers = ((realClient.httpInstance as any)?.interceptors?.request?.handlers ?? []) as Array<{
+        fulfilled?: (cfg: any) => any;
+      }>;
+      const contextInterceptor = requestHandlers.find((h) => typeof h?.fulfilled === 'function' && h.fulfilled.toString().includes('requestContextStorage'));
+      assert.ok(contextInterceptor?.fulfilled, 'FeishuClient must register request context interceptor on httpInstance');
+
+      const controller = new AbortController();
+      const deadlineAt = Date.now() + 2500;
+      await feishuClient.runWithRequestContext({ deadlineAt, signal: controller.signal }, async () => {
+        const cfg = contextInterceptor.fulfilled!({ headers: {}, timeout: 30_000 });
+        assert.equal(cfg.signal, controller.signal, 'interceptor must attach AbortSignal');
+        assert.ok(cfg.timeout > 0 && cfg.timeout <= 2500, `interceptor must clamp timeout to remaining deadline (got ${cfg.timeout})`);
+      });
+    }
+
+    // 2. Card & chunk rate-limit retries reuse identical uuid; distinct chunks use distinct uuids
+    {
+      const recorded: Array<{ msgType: string; uuid?: string; content: string }> = [];
+      let cardAttempt = 0;
+      let chunk1Attempt = 0;
+
+      feishuClient.getClient = (() => ({
+        im: {
+          message: {
+            create: async (payload: { data: { msg_type: string; uuid?: string; content: string } }) => {
+              recorded.push({
+                msgType: payload.data.msg_type,
+                uuid: payload.data.uuid,
+                content: payload.data.content,
+              });
+              if (payload.data.msg_type === 'interactive') {
+                cardAttempt += 1;
+                if (cardAttempt === 1) {
+                  return { code: 230020, msg: 'rate limit' };
+                }
+                return { code: 0, data: { message_id: 'om_card_idemp_ok' } };
+              }
+              if (payload.data.content.includes('AAAA')) {
+                chunk1Attempt += 1;
+                if (chunk1Attempt === 1) {
+                  return { code: 230020, msg: 'rate limit' };
+                }
+              }
+              return { code: 0, data: { message_id: 'om_chunk_ok' } };
+            },
+          },
+        },
+      })) as unknown as typeof feishuClient.getClient;
+
+      let replyText = 'short card reply';
+      const manager = new ChatManager({
+        bindingStore: store,
+        defaultCwd: sandboxRoot,
+        defaultProvider: 'codex',
+        deliveryTimeoutMs: 500,
+        rateLimitRetryBaseDelayMs: 5,
+        maxRateLimitRetries: 2,
+        chunkDelayMs: 0,
+        sessionDecisionNotifier: async () => {},
+        agentFactory: (opts) => {
+          const agent = new ControllableAgent('idemp_agent', opts, () => Date.now());
+          agent.onSendMessage = async () => {
+            await agent.responseCb?.(replyText);
+          };
+          return agent;
+        },
+      });
+
+      await manager.sendMessage('oc_idemp', 'm1');
+      const cardCalls = recorded.filter((c) => c.msgType === 'interactive');
+      assert.equal(cardCalls.length, 2);
+      assert.ok(cardCalls[0].uuid && cardCalls[0].uuid.length <= 50, 'card send must pass Feishu uuid');
+      assert.equal(cardCalls[0].uuid, cardCalls[1].uuid, 'card rate-limit retry must reuse same uuid');
+
+      recorded.length = 0;
+      replyText = `${'A'.repeat(4000)}${'B'.repeat(500)}`; // 2 chunks
+      await manager.sendMessage('oc_idemp', 'm2');
+      const chunk1Calls = recorded.filter((c) => c.content.includes('AAAA'));
+      const chunk2Calls = recorded.filter((c) => c.content.includes('BBBB'));
+      assert.equal(chunk1Calls.length, 2);
+      assert.equal(chunk2Calls.length, 1);
+      assert.ok(chunk1Calls[0].uuid, 'chunk 1 must pass uuid');
+      assert.equal(chunk1Calls[0].uuid, chunk1Calls[1].uuid, 'chunk 1 retry must reuse same uuid');
+      assert.notEqual(chunk1Calls[0].uuid, chunk2Calls[0].uuid, 'distinct chunks must use distinct uuids');
+      await manager.stop();
+    }
+
+    // 3. Card timeout aborts transport AbortSignal and skips plain-text body duplication even if request resolves late
+    {
+      let capturedSignal: AbortSignal | undefined;
+      const lateCardResolve = createDeferred<{ code: number }>();
+      const textBodies: string[] = [];
+
+      feishuClient.getClient = (() => ({
+        im: {
+          message: {
+            create: async (payload: { data: { msg_type: string; content: string } }) => {
+              if (payload.data.msg_type === 'interactive') {
+                capturedSignal = feishuClient.getCurrentRequestContext()?.signal;
+                return lateCardResolve.promise;
+              }
+              textBodies.push(payload.data.content);
+              return { code: 0, data: { message_id: 'om_txt' } };
+            },
+          },
+        },
+      })) as unknown as typeof feishuClient.getClient;
+
+      const manager = new ChatManager({
+        bindingStore: store,
+        defaultCwd: sandboxRoot,
+        defaultProvider: 'codex',
+        deliveryTimeoutMs: 35,
+        chunkDelayMs: 0,
+        sessionDecisionNotifier: async () => {},
+        agentFactory: (opts) => {
+          const agent = new ControllableAgent('timeout_abort_agent', opts, () => Date.now());
+          agent.onSendMessage = async () => {
+            await agent.responseCb?.('DO NOT DUPLICATE BODY');
+          };
+          return agent;
+        },
+      });
+
+      await manager.sendMessage('oc_timeout_abort', 'm1');
+      assert.equal(capturedSignal?.aborted, true, 'delivery timeout must abort transport AbortSignal');
+      assert.equal(
+        textBodies.some((body) => body.includes('DO NOT DUPLICATE BODY')),
+        false,
+        'timed-out card must NOT fall back to duplicate plain-text body',
+      );
+      assert.equal(
+        textBodies.some((body) => body.includes('回复发送超时')),
+        true,
+        'timed-out card should notify user with concise timeout hint',
+      );
+
+      // Late resolution of the timed-out card must not throw unhandled errors
+      lateCardResolve.resolve({ code: 0 });
+      await new Promise((resolve) => setImmediate(resolve));
+      await manager.stop();
+    }
+
+    // 4. Late-arriving addReaction after timeout compensates by calling removeReaction
+    {
+      let capturedSignal: AbortSignal | undefined;
+      const lateReaction = createDeferred<{ code: number; data: { reaction_id: string } }>();
+      const removedReactions: Array<{ messageId: string; reactionId: string }> = [];
+      const removeCalled = createDeferred();
+
+      feishuClient.getClient = (() => ({
+        im: {
+          messageReaction: {
+            create: async () => {
+              capturedSignal = feishuClient.getCurrentRequestContext()?.signal;
+              return lateReaction.promise;
+            },
+            delete: async (payload: { path: { message_id: string; reaction_id: string } }) => {
+              removedReactions.push({
+                messageId: payload.path.message_id,
+                reactionId: payload.path.reaction_id,
+              });
+              removeCalled.resolve();
+              return { code: 0 };
+            },
+          },
+        },
+      })) as unknown as typeof feishuClient.getClient;
+
+      const reactionId = await messageService.addReaction('om_late_typing', 'Typing', 25);
+      assert.equal(reactionId, null, 'timed-out addReaction should return null');
+      assert.equal(capturedSignal?.aborted, true, 'timed-out addReaction must abort transport signal');
+
+      lateReaction.resolve({ code: 0, data: { reaction_id: 'rx_late_999' } });
+      await removeCalled.promise;
+      assert.deepEqual(removedReactions, [{ messageId: 'om_late_typing', reactionId: 'rx_late_999' }]);
+    }
+  } finally {
+    feishuClient.getClient = origGetClient;
+  }
+}
+
+async function testRetryableDestroyAndStopIsolation(): Promise<void> {
+  // 1. Real CodexAgent + CodexMinimalSession retries underlying process.stop() after first failure
+  {
+    const agent = new CodexAgent('oc_codex_retry', sandboxRoot);
+    const session = (agent as any).session;
+    let stopCalls = 0;
+    let onErrorCalls = 0;
+    agent.onError(() => {
+      onErrorCalls += 1;
+    });
+    session.state = 'ready';
+    session.appServerProcess = {
+      stop: async () => {
+        stopCalls += 1;
+        if (stopCalls === 1) {
+          throw new Error('codex stop transient failure');
+        }
+        return null;
+      },
+    };
+
+    await assert.rejects(() => agent.destroy(new Error('fatal turn')), /codex stop transient failure/);
+    assert.equal(stopCalls, 1);
+    assert.equal(onErrorCalls, 1);
+    assert.equal(agent.isAlive(), false);
+    assert.ok(session.appServerProcess, 'CodexMinimalSession must preserve process handle after failed stop');
+
+    await agent.destroy(new Error('should not re-fire'));
+    assert.equal(stopCalls, 2, 'second CodexAgent.destroy() must retry underlying process.stop()');
+    assert.equal(onErrorCalls, 1, 'retry destroy must not re-fire onError callback');
+    assert.equal(session.appServerProcess, null);
+
+    await agent.destroy();
+    assert.equal(stopCalls, 2, 'third CodexAgent.destroy() after success must be a no-op');
+  }
+
+  // 2. Real AgyAgent + AgyAcpSession retries underlying process.stop() after first failure
+  {
+    const agent = new AgyAgent('oc_agy_retry', sandboxRoot);
+    const session = (agent as any).session;
+    let stopCalls = 0;
+    let onErrorCalls = 0;
+    agent.onError(() => {
+      onErrorCalls += 1;
+    });
+    session.state = 'ready';
+    session.acpProcess = {
+      stop: async () => {
+        stopCalls += 1;
+        if (stopCalls === 1) {
+          throw new Error('agy stop transient failure');
+        }
+        return null;
+      },
+    };
+
+    await assert.rejects(() => agent.destroy(new Error('agy boom')), /agy stop transient failure/);
+    assert.equal(stopCalls, 1);
+    assert.equal(onErrorCalls, 1);
+    assert.equal(agent.isAlive(), false);
+    assert.ok(session.acpProcess, 'AgyAcpSession must preserve process handle after failed stop');
+
+    await agent.destroy(new Error('should not re-fire'));
+    assert.equal(stopCalls, 2, 'second AgyAgent.destroy() must retry underlying process.stop()');
+    assert.equal(onErrorCalls, 1, 'retry destroy must not re-fire onError callback');
+    assert.equal(session.acpProcess, null);
+
+    await agent.destroy();
+    assert.equal(stopCalls, 2, 'third AgyAgent.destroy() after success must be a no-op');
+  }
+
+  // 3. Real Claude Agent retries launcher.kill() after first failure without spawning real binary
+  {
+    const origStart = CLILauncher.prototype.start;
+    const origGetProcess = CLILauncher.prototype.getProcess;
+    const origKill = CLILauncher.prototype.kill;
+    let killCalls = 0;
+    let onErrorCalls = 0;
+    try {
+      CLILauncher.prototype.start = function () {};
+      CLILauncher.prototype.getProcess = function () {
+        return { killed: false, stdin: { write: () => true } } as any;
+      };
+      CLILauncher.prototype.kill = async function () {
+        killCalls += 1;
+        if (killCalls === 1) {
+          throw new Error('claude kill transient failure');
+        }
+      };
+
+      const agent = new ClaudeAgent('oc_claude_retry', sandboxRoot);
+      agent.onError(() => {
+        onErrorCalls += 1;
+      });
+
+      await assert.rejects(() => agent.destroy(new Error('claude boom')), /claude kill transient failure/);
+      assert.equal(killCalls, 1);
+      assert.equal(onErrorCalls, 1);
+
+      await agent.destroy(new Error('should not re-fire'));
+      assert.equal(killCalls, 2, 'second Claude Agent.destroy() must retry launcher.kill()');
+      assert.equal(onErrorCalls, 1, 'retry destroy must not re-fire onError callback');
+
+      await agent.destroy();
+      assert.equal(killCalls, 2, 'third Claude Agent.destroy() after success must be a no-op');
+    } finally {
+      CLILauncher.prototype.start = origStart;
+      CLILauncher.prototype.getProcess = origGetProcess;
+      CLILauncher.prototype.kill = origKill;
+    }
+  }
+
+  // 4. ChatManager.stop() isolates per-agent destroy failures so remaining active and leftover agents still close
+  {
+    const { store } = createMemoryBindingStore();
+    const destroyCounts = new Map<string, number>();
+
+    const manager = new ChatManager({
+      bindingStore: store,
+      defaultCwd: sandboxRoot,
+      defaultProvider: 'codex',
+      sessionDecisionNotifier: async () => {},
+      agentFactory: (opts) => {
+        const agent = new ControllableAgent(`stop_${opts.chatId}`, opts, () => Date.now());
+        agent.onDestroy = async () => {
+          const count = (destroyCounts.get(opts.chatId) ?? 0) + 1;
+          destroyCounts.set(opts.chatId, count);
+          if (opts.chatId === 'oc_stop_fail_first' && count === 1) {
+            throw new Error('active agent 1 destroy rejected');
+          }
+          if (opts.chatId === 'oc_stop_prev_failed' && count === 1) {
+            throw new Error('detached agent initial destroy rejected');
+          }
+        };
+        return agent;
+      },
+    });
+
+    await manager.sendMessage('oc_stop_prev_failed', 'hi');
+    await manager.reset('oc_stop_prev_failed'); // puts agent into failedDestroyAgents (count=1)
+
+    await manager.sendMessage('oc_stop_fail_first', 'hi');
+    await manager.sendMessage('oc_stop_healthy_second', 'hi');
+
+    await manager.stop();
+    assert.equal(destroyCounts.get('oc_stop_fail_first'), 1, 'first active agent destroy attempted');
+    assert.equal(
+      destroyCounts.get('oc_stop_healthy_second'),
+      1,
+      'second active agent MUST still be destroyed even when first active agent fails',
+    );
+    assert.equal(
+      destroyCounts.get('oc_stop_prev_failed'),
+      2,
+      'previously failed detached agent MUST still be retried even when active agent fails',
+    );
+
+    // Second stop() retries the active agent that failed on the first stop()
+    await manager.stop();
+    assert.equal(destroyCounts.get('oc_stop_fail_first'), 2, 'failed active agent retained for retry on subsequent stop()');
+  }
+}
+
+async function testMedium126ConcurrencyPersistenceAndShutdown(): Promise<void> {
+  const dirA = path.join(sandboxRoot, 'm126-a');
+  const dirB = path.join(sandboxRoot, 'm126-b');
+  mkdirSync(dirA, { recursive: true });
+  mkdirSync(dirB, { recursive: true });
+
+  // 1. Medium #2: Real ChatBindingStore atomic setBindingAndChatState + EACCES on binding write does NOT orphan agent
+  {
+    const bindingsFile = path.join(sandboxRoot, 'm2-bindings.json');
+    const realStore = new RealChatBindingStore(bindingsFile);
+    const created: ControllableAgent[] = [];
+    const manager = new ChatManager({
+      bindingStore: realStore,
+      defaultCwd: dirA,
+      defaultProvider: 'agy',
+      agySessionListProvider: async () => [
+        { sessionId: 'sess-dir-b', cwd: dirB, mtimeMs: Date.now(), firstMessage: 'b', filePath: '' },
+      ],
+      sessionDecisionNotifier: async () => {},
+      agentFactory: (opts) => {
+        const agent = new ControllableAgent(`m2_${created.length + 1}`, opts, () => Date.now());
+        created.push(agent);
+        return agent;
+      },
+    });
+
+    // Normal atomic resume commits both binding and chatState together in real file store
+    const resumeMsg = await manager.resumeSession('oc_m2_atomic', 'sess-dir-b', { expectedCwd: dirB });
+    assert.match(resumeMsg, /sess-dir-b/);
+    assert.equal(realStore.get('oc_m2_atomic')?.cwd, dirB);
+    assert.equal(realStore.getChatState('oc_m2_atomic')?.sessionId, 'sess-dir-b');
+    await manager.stop();
+
+    // EACCES during switchCwd & resumeSession must NOT detach/orphan active agent or bump generation
+    const { store: failStore } = createMemoryBindingStore();
+    let failWrites = false;
+    const origSet = failStore.set.bind(failStore);
+    failStore.set = ((chatId: string, cwd: string) => {
+      if (failWrites) {
+        const err = new Error('EACCES: permission denied') as NodeJS.ErrnoException;
+        err.code = 'EACCES';
+        throw err;
+      }
+      return origSet(chatId, cwd);
+    }) as typeof failStore.set;
+
+    const trackedAgents: ControllableAgent[] = [];
+    const managerFail = new ChatManager({
+      bindingStore: failStore,
+      defaultCwd: dirA,
+      defaultProvider: 'agy',
+      agySessionListProvider: async () => [
+        { sessionId: 'sess-eacces-b', cwd: dirB, mtimeMs: Date.now(), firstMessage: 'b', filePath: '' },
+      ],
+      sessionDecisionNotifier: async () => {},
+      agentFactory: (opts) => {
+        const agent = new ControllableAgent(`m2_eacces_${trackedAgents.length + 1}`, opts, () => Date.now());
+        trackedAgents.push(agent);
+        return agent;
+      },
+    });
+
+    await managerFail.sendMessage('oc_m2_eacces', 'start active agent');
+    assert.equal(trackedAgents.length, 1);
+    const activeAgent = trackedAgents[0];
+    const genBefore = managerFail.getControlGeneration('oc_m2_eacces');
+
+    failWrites = true;
+    await assert.rejects(() => managerFail.switchCwd('oc_m2_eacces', dirB), /EACCES/);
+    assert.equal(managerFail.getControlGeneration('oc_m2_eacces'), genBefore, 'failed switchCwd must not bump generation');
+    assert.equal(managerFail.getCurrentCwd('oc_m2_eacces'), dirA, 'failed switchCwd must preserve current cwd');
+    assert.equal(activeAgent.destroyCalls, 0, 'failed switchCwd must keep active agent attached');
+
+    let beforeCommitCalled = false;
+    await assert.rejects(
+      () => managerFail.resumeSession('oc_m2_eacces', 'sess-eacces-b', {
+        expectedCwd: dirB,
+        beforeCommit: () => {
+          beforeCommitCalled = true;
+          return 0;
+        },
+      }),
+      /EACCES/,
+    );
+    assert.equal(beforeCommitCalled, false, 'failed resume persistence must abort before clearing queue');
+    assert.equal(managerFail.getControlGeneration('oc_m2_eacces'), genBefore);
+
+    // Crucial check: stop() MUST destroy the active agent (not orphaned!)
+    await managerFail.stop();
+    assert.equal(activeAgent.destroyCalls, 1, 'stop() must still destroy agent after failed binding write');
+  }
+
+  // 2. Medium #1: Lock-scoped same-cwd / same-provider checks still run beforeCommit when prior lock holder changed state
+  {
+    const origWorkRoot = config.agent.workRoot;
+    const origBindingGet = chatBindingStore.get.bind(chatBindingStore);
+    const origBindingSet = chatBindingStore.set.bind(chatBindingStore);
+    const origBindingGetState = chatBindingStore.getChatState.bind(chatBindingStore);
+    const origBindingSetState = chatBindingStore.setChatState.bind(chatBindingStore);
+    const origSendText = messageService.sendTextMessage.bind(messageService);
+    const origSendCard = messageService.sendCardMessage.bind(messageService);
+    const origAddReaction = messageService.addReaction.bind(messageService);
+    const origRemoveReaction = messageService.removeReaction.bind(messageService);
+    const origAgentFactory = (chatManager as any).agentFactory;
+    const origAgyListProvider = (chatManager as any).agySessionListProvider;
+
+    const bindings = new Map<string, ChatBinding>();
+    const states = new Map<string, PersistedChatState>();
+
+    try {
+      config.agent.workRoot = sandboxRoot;
+      chatBindingStore.get = ((chatId: string) => bindings.get(chatId) ?? null) as typeof chatBindingStore.get;
+      chatBindingStore.set = ((chatId: string, cwd: string) => {
+        const b = { cwd, updatedAt: new Date().toISOString() };
+        bindings.set(chatId, b);
+        return b;
+      }) as typeof chatBindingStore.set;
+      chatBindingStore.getChatState = ((chatId: string) => states.get(chatId) ?? null) as typeof chatBindingStore.getChatState;
+      chatBindingStore.setChatState = ((chatId: string, input: PersistedChatStateInput) => {
+        const s: PersistedChatState = { ...input, updatedAt: new Date().toISOString() };
+        states.set(chatId, s);
+        return s;
+      }) as typeof chatBindingStore.setChatState;
+
+      const chatId = 'oc_m1_same_cwd_race';
+      bindings.set(chatId, { cwd: sandboxRoot, updatedAt: new Date().toISOString() });
+      await chatManager.switchCwd(chatId, sandboxRoot);
+      await chatManager.switchProvider(chatId, 'agy');
+
+      const resumeLookupStarted = createDeferred();
+      const releaseResumeLookup = createDeferred<Array<{ sessionId: string; cwd: string; mtimeMs: number; firstMessage: string }>>();
+      const destroyStarted = createDeferred();
+      const releaseDestroy = createDeferred();
+      const cardMessages: string[] = [];
+      const textMessages: string[] = [];
+
+      messageService.sendTextMessage = (async (c: string, text: string) => {
+        if (c === chatId) {
+          textMessages.push(text);
+        }
+      }) as typeof messageService.sendTextMessage;
+      messageService.sendCardMessage = (async (c: string, md: string) => {
+        if (c === chatId) {
+          cardMessages.push(md);
+        }
+      }) as typeof messageService.sendCardMessage;
+      messageService.addReaction = (async () => null) as typeof messageService.addReaction;
+      messageService.removeReaction = (async () => {}) as typeof messageService.removeReaction;
+
+      // Seed an active agent whose destroy pauses right after /resume commits dirB
+      (chatManager as any).agentFactory = (opts: CreateAgentOptions) => {
+        const agent = new ControllableAgent(`m1_${opts.cwd}`, opts, () => Date.now());
+        agent.onDestroy = async () => {
+          destroyStarted.resolve();
+          await releaseDestroy.promise;
+        };
+        return agent;
+      };
+      await chatManager.sendMessage(chatId, 'seed active agent in root');
+
+      let listCallCount = 0;
+      (chatManager as any).agySessionListProvider = async () => {
+        listCallCount += 1;
+        if (listCallCount === 1) {
+          resumeLookupStarted.resolve();
+          return releaseResumeLookup.promise;
+        }
+        return [{ sessionId: 'sess-m1-b', cwd: dirB, mtimeMs: Date.now(), firstMessage: 'b' }];
+      };
+
+      // Step 1: /resume holds withChatMutationLock waiting for history validation
+      const resumePromise = chatManager.resumeSession(chatId, 'sess-m1-b', { expectedCwd: dirB });
+      await resumeLookupStarted.promise;
+
+      // Step 2: /cd . arrives while cwd is STILL sandboxRoot outside the lock -> must NOT bypass lock-scoped switch prep!
+      const cdDotPromise = handleMessage(createEvent('om_m1_cd_dot', chatId, '/cd .') as never);
+      await new Promise((resolve) => setImmediate(resolve));
+
+      // Step 3: /resume commits dirB and pauses in old agent destroy; enqueue a normal message now (targeting dirB)
+      releaseResumeLookup.resolve([{ sessionId: 'sess-m1-b', cwd: dirB, mtimeMs: Date.now(), firstMessage: 'b' }]);
+      await destroyStarted.promise;
+      await handleMessage(createEvent('om_m1_queued', chatId, 'queued before cd dot commits') as never);
+
+      // Step 4: Release /resume destroy -> /cd . acquires lock, sees dirB -> sandboxRoot, clears queued message and reports droppedCount=1!
+      releaseDestroy.resolve();
+      await Promise.all([resumePromise, cdDotPromise]);
+
+      assert.equal(chatManager.getCurrentCwd(chatId), sandboxRoot);
+      assert.equal(
+        cardMessages.some((md) => md.includes('已清空 1 条排队消息。'))
+          || textMessages.some((t) => t.includes('已清空 1 条排队消息。')),
+        true,
+        '/cd . transitioning dirB -> root must clear queued message inside lock and report droppedCount=1',
+      );
+
+      // Also verify switchProvider inside-lock check directly
+      const { store: provStore } = createMemoryBindingStore();
+      let prov1DestroyGate = createDeferred();
+      const prov1DestroyStarted = createDeferred();
+      const provManager = new ChatManager({
+        bindingStore: provStore,
+        defaultCwd: dirA,
+        defaultProvider: 'codex',
+        sessionDecisionNotifier: async () => {},
+        agentFactory: (opts) => {
+          const agent = new ControllableAgent(`prov_${opts.provider}`, opts, () => Date.now());
+          agent.onDestroy = async () => {
+            prov1DestroyStarted.resolve();
+            await prov1DestroyGate.promise;
+          };
+          return agent;
+        },
+      });
+      await provManager.sendMessage('oc_m1_prov', 'seed');
+      const switchToAgy = provManager.switchProvider('oc_m1_prov', 'agy');
+      await prov1DestroyStarted.promise;
+      let secondBeforeCommitCalled = false;
+      const switchBackToCodex = provManager.switchProvider('oc_m1_prov', 'codex', {
+        beforeCommit: () => {
+          secondBeforeCommitCalled = true;
+          return 1;
+        },
+      });
+      prov1DestroyGate.resolve();
+      await Promise.all([switchToAgy, switchBackToCodex]);
+      assert.equal(secondBeforeCommitCalled, true, 'switchProvider back to codex after agy must invoke beforeCommit inside lock');
+      await provManager.stop();
+    } finally {
+      config.agent.workRoot = origWorkRoot;
+      chatBindingStore.get = origBindingGet;
+      chatBindingStore.set = origBindingSet;
+      chatBindingStore.getChatState = origBindingGetState;
+      chatBindingStore.setChatState = origBindingSetState;
+      messageService.sendTextMessage = origSendText;
+      messageService.sendCardMessage = origSendCard;
+      messageService.addReaction = origAddReaction;
+      messageService.removeReaction = origRemoveReaction;
+      (chatManager as any).agentFactory = origAgentFactory;
+      (chatManager as any).agySessionListProvider = origAgyListProvider;
+    }
+  }
+
+  // 3. Medium #6 (Queue unit): stop() waits for active runWithChatPaused and cancels paused queued tasks
+  {
+    const ran: string[] = [];
+    const queue = new ChatWorkloadQueue<{ chatId: string; id: string }>({
+      describeTask: (t) => ({
+        chatId: t.chatId,
+        messageId: t.id,
+        senderId: 'ou_admin',
+        provider: 'codex',
+        messageType: 'text',
+        textLength: 1,
+        imageCount: 0,
+        enqueuedAt: Date.now(),
+      }),
+      processTask: async (t) => {
+        ran.push(t.id);
+      },
+    });
+
+    const controlStarted = createDeferred();
+    const releaseControl = createDeferred();
+    let controlFinished = false;
+    const controlPromise = queue.runWithChatPaused('oc_m6_q', async () => {
+      controlStarted.resolve();
+      await releaseControl.promise;
+      controlFinished = true;
+    });
+    await controlStarted.promise;
+
+    queue.enqueue({ chatId: 'oc_m6_q', id: 'm_paused_1' });
+    assert.equal(queue.getTotalQueuedMessages(), 1);
+
+    let stopDone = false;
+    const stopPromise = queue.stop().then(() => {
+      stopDone = true;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(stopDone, false, 'queue.stop() must wait for active runWithChatPaused control switch');
+    assert.equal(queue.getTotalQueuedMessages(), 0, 'queue.stop() must explicitly cancel unstarted paused tasks');
+
+    releaseControl.resolve();
+    await Promise.all([controlPromise, stopPromise]);
+    assert.equal(controlFinished, true);
+    assert.deepEqual(ran, [], 'cancelled paused task must not run after stop()');
+  }
+
+  // 4. Medium #6 (Real handler integration — runs LAST because stopMessageHandling closes acceptingMessages)
+  {
+    const origWorkRoot = config.agent.workRoot;
+    const origBindingGet = chatBindingStore.get.bind(chatBindingStore);
+    const origBindingSet = chatBindingStore.set.bind(chatBindingStore);
+    const origBindingGetState = chatBindingStore.getChatState.bind(chatBindingStore);
+    const origBindingSetState = chatBindingStore.setChatState.bind(chatBindingStore);
+    const origSendText = messageService.sendTextMessage.bind(messageService);
+    const origSendCard = messageService.sendCardMessage.bind(messageService);
+    const origAddReaction = messageService.addReaction.bind(messageService);
+    const origRemoveReaction = messageService.removeReaction.bind(messageService);
+    const origAgentFactory = (chatManager as any).agentFactory;
+
+    const bindings = new Map<string, ChatBinding>();
+    const states = new Map<string, PersistedChatState>();
+
+    try {
+      config.agent.workRoot = sandboxRoot;
+      chatBindingStore.get = ((chatId: string) => bindings.get(chatId) ?? null) as typeof chatBindingStore.get;
+      chatBindingStore.set = ((chatId: string, cwd: string) => {
+        const b = { cwd, updatedAt: new Date().toISOString() };
+        bindings.set(chatId, b);
+        return b;
+      }) as typeof chatBindingStore.set;
+      chatBindingStore.getChatState = ((chatId: string) => states.get(chatId) ?? null) as typeof chatBindingStore.getChatState;
+      chatBindingStore.setChatState = ((chatId: string, input: PersistedChatStateInput) => {
+        const s: PersistedChatState = { ...input, updatedAt: new Date().toISOString() };
+        states.set(chatId, s);
+        return s;
+      }) as typeof chatBindingStore.setChatState;
+      messageService.sendTextMessage = (async () => {}) as typeof messageService.sendTextMessage;
+      messageService.sendCardMessage = (async () => {}) as typeof messageService.sendCardMessage;
+      messageService.addReaction = (async () => null) as typeof messageService.addReaction;
+      messageService.removeReaction = (async () => {}) as typeof messageService.removeReaction;
+
+      const chatId = 'oc_m6_handler_stop';
+      bindings.set(chatId, { cwd: dirA, updatedAt: new Date().toISOString() });
+      await chatManager.switchCwd(chatId, dirA);
+
+      const destroyStarted = createDeferred();
+      const releaseDestroy = createDeferred();
+      const postSwitchExecuted: string[] = [];
+
+      (chatManager as any).agentFactory = (opts: CreateAgentOptions) => {
+        const agent = new ControllableAgent(`m6_${opts.cwd}`, opts, () => Date.now());
+        if (opts.cwd === dirA) {
+          agent.onDestroy = async () => {
+            destroyStarted.resolve();
+            await releaseDestroy.promise;
+          };
+        } else {
+          agent.onSendMessage = async (text) => {
+            postSwitchExecuted.push(text);
+          };
+        }
+        return agent;
+      };
+
+      await chatManager.sendMessage(chatId, 'seed m6 agent');
+
+      let cdCompleted = false;
+      const cdPromise = handleMessage(createEvent('om_m6_cd', chatId, `/cd ${dirB}`) as never).then(() => {
+        cdCompleted = true;
+      });
+      await destroyStarted.promise;
+
+      // Enqueue a message while /cd holds the chat paused waiting on old agent destroy
+      await handleMessage(createEvent('om_m6_msg', chatId, 'must cancel on shutdown') as never);
+
+      let stopCompleted = false;
+      const stopPromise = stopMessageHandling().then(() => {
+        stopCompleted = true;
+      });
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      assert.equal(stopCompleted, false, 'stopMessageHandling() must NOT return while /cd is still destroying old agent');
+
+      releaseDestroy.resolve();
+      await Promise.all([cdPromise, stopPromise]);
+      assert.equal(cdCompleted, true, '/cd must finish before stopMessageHandling() returns');
+      assert.deepEqual(postSwitchExecuted, [], 'paused message enqueued during /cd must be cancelled on shutdown');
+    } finally {
+      config.agent.workRoot = origWorkRoot;
+      chatBindingStore.get = origBindingGet;
+      chatBindingStore.set = origBindingSet;
+      chatBindingStore.getChatState = origBindingGetState;
+      chatBindingStore.setChatState = origBindingSetState;
+      messageService.sendTextMessage = origSendText;
+      messageService.sendCardMessage = origSendCard;
+      messageService.addReaction = origAddReaction;
+      messageService.removeReaction = origRemoveReaction;
+      (chatManager as any).agentFactory = origAgentFactory;
+    }
+  }
+}
+
 async function main(): Promise<void> {
   try {
     await testChatManagerConcurrencyAndDelivery();
     await testRealEntryInterleavingAndMenuAndAutoBind();
     await testFeishuBusinessCodeHandling();
+    await testTransportTimeoutIdempotencyAndLateReaction();
+    await testRetryableDestroyAndStopIsolation();
+    await testMedium126ConcurrencyPersistenceAndShutdown();
     testSuiteCompleted = true;
     console.log('batch1-session-concurrency-and-delivery.test.ts passed');
   } finally {

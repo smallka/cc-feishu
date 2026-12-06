@@ -26,6 +26,57 @@ export class FeishuApiError extends Error {
   }
 }
 
+export class FeishuDeliveryTimeoutError extends Error {
+  readonly outcome = 'unknown' as const;
+  readonly action: string;
+  readonly timeoutMs: number;
+
+  constructor(action: string, timeoutMs: number) {
+    super(`${action} timed out after ${timeoutMs}ms`);
+    this.name = 'FeishuDeliveryTimeoutError';
+    this.action = action;
+    this.timeoutMs = timeoutMs;
+  }
+}
+
+export interface SendMessageRequestOptions {
+  uuid?: string;
+  timeoutMs?: number;
+}
+
+export function isDeliveryOutcomeUnknownError(error: unknown): boolean {
+  if (error instanceof FeishuDeliveryTimeoutError) {
+    return true;
+  }
+  if (!error || typeof error !== 'object') {
+    return false;
+  }
+
+  const record = error as {
+    name?: unknown;
+    code?: unknown;
+    outcome?: unknown;
+    message?: unknown;
+  };
+  if (record.outcome === 'unknown') {
+    return true;
+  }
+  if (record.name === 'AbortError' || record.name === 'CanceledError') {
+    return true;
+  }
+  if (
+    record.code === 'ECONNABORTED'
+    || record.code === 'ETIMEDOUT'
+    || record.code === 'ERR_CANCELED'
+  ) {
+    return true;
+  }
+  if (error instanceof FeishuApiError) {
+    return false;
+  }
+  return typeof record.message === 'string' && /timed?\s*out/i.test(record.message);
+}
+
 function assertFeishuResponseOk(response: unknown, action: string): void {
   if (!response || typeof response !== 'object') {
     return;
@@ -43,38 +94,124 @@ function assertFeishuResponseOk(response: unknown, action: string): void {
   throw new FeishuApiError(action, code, msg);
 }
 
-function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
-  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
-    return promise;
+async function runWithTransportTimeout<T>(
+  action: () => Promise<T>,
+  timeoutMs: number,
+  label: string,
+): Promise<T> {
+  const controller = new AbortController();
+  const outerCtx = feishuClient.getCurrentRequestContext();
+  const onOuterAbort = () => controller.abort();
+  if (outerCtx?.signal) {
+    if (outerCtx.signal.aborted) {
+      controller.abort();
+    } else {
+      outerCtx.signal.addEventListener('abort', onOuterAbort, { once: true });
+    }
   }
 
+  const hasLocalTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0;
+  const localDeadline = hasLocalTimeout ? Date.now() + timeoutMs : Number.POSITIVE_INFINITY;
+  const outerDeadline = typeof outerCtx?.deadlineAt === 'number' ? outerCtx.deadlineAt : Number.POSITIVE_INFINITY;
+  const effectiveDeadline = Math.min(localDeadline, outerDeadline);
+
+  if (!Number.isFinite(effectiveDeadline)) {
+    try {
+      return await feishuClient.runWithRequestContext({ signal: controller.signal }, action);
+    } finally {
+      outerCtx?.signal?.removeEventListener('abort', onOuterAbort);
+    }
+  }
+
+  const effectiveTimeoutMs = Math.max(1, effectiveDeadline - Date.now());
   let timer: ReturnType<typeof setTimeout> | null = null;
   const timeoutPromise = new Promise<never>((_resolve, reject) => {
     timer = setTimeout(() => {
-      reject(new Error(`${label} timed out after ${timeoutMs}ms`));
-    }, timeoutMs);
+      controller.abort();
+      reject(new FeishuDeliveryTimeoutError(label, hasLocalTimeout ? timeoutMs : effectiveTimeoutMs));
+    }, effectiveTimeoutMs);
   });
 
-  return Promise.race([promise, timeoutPromise]).finally(() => {
+  const requestPromise = feishuClient.runWithRequestContext(
+    { deadlineAt: effectiveDeadline, signal: controller.signal },
+    action,
+  );
+  requestPromise.catch(() => {});
+
+  try {
+    return await Promise.race([requestPromise, timeoutPromise]);
+  } finally {
     if (timer) {
       clearTimeout(timer);
       timer = null;
     }
-  });
+    outerCtx?.signal?.removeEventListener('abort', onOuterAbort);
+  }
 }
 
 class MessageService {
-  async addReaction(messageId: string, emojiType: string): Promise<string | null> {
+  async addReaction(
+    messageId: string,
+    emojiType: string,
+    timeoutMs = DEFAULT_REACTION_TIMEOUT_MS,
+  ): Promise<string | null> {
+    let timedOut = false;
     try {
       const client = feishuClient.getClient();
-      const res = await withTimeout(
-        (client.im.messageReaction as any).create({
+      const controller = new AbortController();
+      const hasFiniteTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0;
+      const deadlineAt = hasFiniteTimeout ? Date.now() + timeoutMs : undefined;
+
+      const requestPromise = feishuClient.runWithRequestContext(
+        { deadlineAt, signal: controller.signal },
+        () => (client.im.messageReaction as any).create({
           path: { message_id: messageId },
           data: { reaction_type: { emoji_type: emojiType } },
         }),
-        DEFAULT_REACTION_TIMEOUT_MS,
-        'Feishu addReaction',
-      ) as any;
+      );
+
+      requestPromise.then((lateRes: any) => {
+        if (!timedOut) {
+          return;
+        }
+        try {
+          assertFeishuResponseOk(lateRes, 'Feishu addReaction');
+          const lateReactionId = lateRes?.data?.reaction_id;
+          if (typeof lateReactionId === 'string' && lateReactionId) {
+            logger.warn('Compensating late addReaction after timeout', {
+              messageId,
+              emojiType,
+              reactionId: lateReactionId,
+            });
+            void this.removeReaction(messageId, lateReactionId, timeoutMs);
+          }
+        } catch {
+          // Non-zero business code means no reaction was created.
+        }
+      }).catch(() => {});
+
+      let res: any;
+      if (hasFiniteTimeout) {
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        const timeoutPromise = new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => {
+            timedOut = true;
+            controller.abort();
+            reject(new FeishuDeliveryTimeoutError('Feishu addReaction', timeoutMs));
+          }, timeoutMs);
+        });
+        try {
+          res = await Promise.race([requestPromise, timeoutPromise]);
+        } finally {
+          if (timer) {
+            clearTimeout(timer);
+            timer = null;
+          }
+        }
+      } else {
+        res = await requestPromise;
+      }
+
       assertFeishuResponseOk(res, 'Feishu addReaction');
       return res?.data?.reaction_id ?? null;
     } catch (error) {
@@ -83,14 +220,18 @@ class MessageService {
     }
   }
 
-  async removeReaction(messageId: string, reactionId: string): Promise<void> {
+  async removeReaction(
+    messageId: string,
+    reactionId: string,
+    timeoutMs = DEFAULT_REACTION_TIMEOUT_MS,
+  ): Promise<void> {
     try {
       const client = feishuClient.getClient();
-      const res = await withTimeout(
-        (client.im.messageReaction as any).delete({
+      const res = await runWithTransportTimeout(
+        () => (client.im.messageReaction as any).delete({
           path: { message_id: messageId, reaction_id: reactionId },
         }),
-        DEFAULT_REACTION_TIMEOUT_MS,
+        timeoutMs,
         'Feishu removeReaction',
       );
       assertFeishuResponseOk(res, 'Feishu removeReaction');
@@ -99,12 +240,17 @@ class MessageService {
     }
   }
 
-  async sendTextMessage(chatId: string, text: string): Promise<void> {
+  async sendTextMessage(
+    chatId: string,
+    text: string,
+    options?: SendMessageRequestOptions,
+  ): Promise<void> {
     try {
       const client = feishuClient.getClient();
+      const effectiveTimeoutMs = options?.timeoutMs ?? DEFAULT_SEND_TIMEOUT_MS;
 
-      const res = await withTimeout(
-        client.im.message.create({
+      const res = await runWithTransportTimeout(
+        () => client.im.message.create({
           params: {
             receive_id_type: 'chat_id',
           },
@@ -112,9 +258,10 @@ class MessageService {
             receive_id: chatId,
             msg_type: 'text',
             content: JSON.stringify({ text }),
+            ...(options?.uuid ? { uuid: options.uuid } : {}),
           },
         }),
-        DEFAULT_SEND_TIMEOUT_MS,
+        effectiveTimeoutMs,
         'Feishu sendTextMessage',
       );
       assertFeishuResponseOk(res, 'Feishu sendTextMessage');
@@ -126,13 +273,18 @@ class MessageService {
     }
   }
 
-  async sendCardMessage(chatId: string, markdown: string): Promise<void> {
+  async sendCardMessage(
+    chatId: string,
+    markdown: string,
+    options?: SendMessageRequestOptions,
+  ): Promise<void> {
     try {
       const client = feishuClient.getClient();
       const normalizedMarkdown = normalizeFeishuMarkdown(markdown);
+      const effectiveTimeoutMs = options?.timeoutMs ?? DEFAULT_SEND_TIMEOUT_MS;
 
-      const res = await withTimeout(
-        client.im.message.create({
+      const res = await runWithTransportTimeout(
+        () => client.im.message.create({
           params: {
             receive_id_type: 'chat_id',
           },
@@ -150,9 +302,10 @@ class MessageService {
                 },
               ],
             }),
+            ...(options?.uuid ? { uuid: options.uuid } : {}),
           },
         }),
-        DEFAULT_SEND_TIMEOUT_MS,
+        effectiveTimeoutMs,
         'Feishu sendCardMessage',
       );
       assertFeishuResponseOk(res, 'Feishu sendCardMessage');

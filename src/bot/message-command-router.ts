@@ -562,13 +562,16 @@ async function executeMenuAction(chatId: string, action: MenuAction, options: Co
     return;
   }
 
-  const { result, droppedCount } = chatManager.getProvider(chatId) === action.provider
-    ? { result: await chatManager.switchProvider(chatId, action.provider), droppedCount: 0 }
-    : await executeWithSessionSwitch(chatId, options, async (prepareSwitch) => {
-      const cleared = await prepareSwitch();
-      const switched = await chatManager.switchProvider(chatId, action.provider);
-      return { result: switched, droppedCount: cleared };
+  const { result, droppedCount } = await executeWithSessionSwitch(chatId, options, async (prepareSwitch) => {
+    let cleared = 0;
+    const switched = await chatManager.switchProvider(chatId, action.provider, {
+      beforeCommit: async () => {
+        cleared = await prepareSwitch();
+        return cleared;
+      },
     });
+    return { result: switched, droppedCount: cleared };
+  });
   await messageService.sendTextMessage(
     chatId,
     formatProviderSwitchMessage(
@@ -582,16 +585,16 @@ async function executeMenuAction(chatId: string, action: MenuAction, options: Co
 }
 
 async function switchCwd(chatId: string, cwd: string, options: CommandRouteOptions): Promise<void> {
-  let droppedCount = 0;
-  if (chatManager.getCurrentCwd(chatId) === cwd) {
-    await chatManager.switchCwd(chatId, cwd);
-  } else {
-    droppedCount = await executeWithSessionSwitch(chatId, options, async (prepareSwitch) => {
-      const cleared = await prepareSwitch();
-      await chatManager.switchCwd(chatId, cwd);
-      return cleared;
+  const droppedCount = await executeWithSessionSwitch(chatId, options, async (prepareSwitch) => {
+    let cleared = 0;
+    await chatManager.switchCwd(chatId, cwd, {
+      beforeCommit: async () => {
+        cleared = await prepareSwitch();
+        return cleared;
+      },
     });
-  }
+    return cleared;
+  });
 
   const droppedNotice = droppedCount > 0 ? `\n已清空 ${droppedCount} 条排队消息。` : '';
   if (chatManager.supportsSessionResume(chatId)) {

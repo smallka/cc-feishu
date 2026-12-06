@@ -13,6 +13,7 @@ export class Agent implements ChatAgent {
   private readonly bridge: CLIBridge;
   private readonly startTime: number;
   private destroyed = false;
+  private processKilled = false;
   private onResponseCallback: OnResponseCallback | null = null;
   private onErrorCallback: OnErrorCallback | null = null;
 
@@ -113,33 +114,39 @@ export class Agent implements ChatAgent {
   }
 
   async destroy(error?: Error): Promise<void> {
-    if (this.destroyed) {
+    if (this.destroyed && this.processKilled) {
       return;
     }
 
+    const firstDestroy = !this.destroyed;
     this.destroyed = true;
 
     logger.info('[Agent] Destroying agent', {
       chatId: this.chatId,
       agentId: this.agentId,
+      isRetry: !firstDestroy,
       hasError: !!error,
       error: error?.message,
     });
 
-    if (error && this.onErrorCallback) {
-      try {
-        this.onErrorCallback(error);
-      } catch (err) {
-        logger.error('[Agent] Error in onError callback', {
-          agentId: this.agentId,
-          error: err,
-        });
+    if (firstDestroy) {
+      if (error && this.onErrorCallback) {
+        try {
+          this.onErrorCallback(error);
+        } catch (err) {
+          logger.error('[Agent] Error in onError callback', {
+            agentId: this.agentId,
+            error: err,
+          });
+        }
       }
+
+      this.bridge.rejectInit('Agent destroyed');
+      this.bridge.detachProcess();
     }
 
-    this.bridge.rejectInit('Agent destroyed');
-    this.bridge.detachProcess();
     await this.launcher.kill();
+    this.processKilled = true;
   }
 
   getAgentId(): string {
